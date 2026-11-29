@@ -199,7 +199,9 @@ enum class PreferredTransitApp(
 data class AppSettings(
     val preferredMapsApp: PreferredMapsApp = PreferredMapsApp.GOOGLE_MAPS,
     val preferredTransitApp: PreferredTransitApp = PreferredTransitApp.MVV_APP,
-    val autoRegionDetection: Boolean = true
+    val autoRegionDetection: Boolean = true,
+    val performanceMode: Boolean = false,
+    val performanceModePromptShown: Boolean = false
 )
 
 data class TransitRegionRecommendation(

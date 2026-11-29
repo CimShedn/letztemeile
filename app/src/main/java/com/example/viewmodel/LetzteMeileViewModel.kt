@@ -1,8 +1,21 @@
 package com.example.viewmodel
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import com.example.data.local.CustomScooterEntity
 import com.example.data.local.FavoritePlaceEntity
 import com.example.data.local.LetzteMeileDatabase
@@ -58,6 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 enum class MapPointRole {
     START,
@@ -92,7 +106,8 @@ data class MapScreenUiState(
 data class CameraMoveRequest(
     val target: GeoPoint,
     val zoom: Double = 13.5,
-    val requestId: Long = System.currentTimeMillis()
+    val requestId: Long = System.currentTimeMillis(),
+    val animate: Boolean = true
 )
 
 sealed interface RoutingStatus {
@@ -174,18 +189,36 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
+    private val sessionPrefs: SharedPreferences = application.getSharedPreferences(
+        SESSION_PREFS_NAME,
+        Context.MODE_PRIVATE
+    )
+
+    private val initialSyncGpsPoint: GeoPoint? = readSyncLastKnownLocation(application)
+    private val initialSavedCamera: SavedCameraPosition? = loadSavedCameraPosition()
+    private val initialCameraCenter: GeoPoint =
+        initialSyncGpsPoint ?: initialSavedCamera?.center ?: GeoDistanceUtils.MUNICH_CENTER
+    private val initialCameraZoom: Double =
+        if (initialSyncGpsPoint != null) STARTUP_GPS_ZOOM else (initialSavedCamera?.zoom ?: DEFAULT_FALLBACK_ZOOM)
+
     private val _currentRegion = MutableStateFlow(
-        TransitRegionDetector.detectRegion(GeoDistanceUtils.MUNICH_CENTER)
+        TransitRegionDetector.detectRegion(initialCameraCenter)
     )
     val currentRegion: StateFlow<TransitRegionRecommendation> = _currentRegion.asStateFlow()
 
     private val _regionSwitchPrompt = MutableStateFlow<TransitRegionRecommendation?>(null)
     val regionSwitchPrompt: StateFlow<TransitRegionRecommendation?> = _regionSwitchPrompt.asStateFlow()
 
-    private val _mapState = MutableStateFlow(MapScreenUiState())
+    private val _mapState = MutableStateFlow(
+        MapScreenUiState(
+            userLocation = initialSyncGpsPoint,
+            lastCameraCenter = initialCameraCenter,
+            lastCameraZoom = initialCameraZoom
+        )
+    )
     val mapState: StateFlow<MapScreenUiState> = _mapState.asStateFlow()
 
-    private val _routeState = MutableStateFlow(RouteScreenUiState())
+    private val _routeState = MutableStateFlow(loadSavedRouteState())
     val routeState: StateFlow<RouteScreenUiState> = _routeState.asStateFlow()
 
     private val _regionalPackageStatuses = MutableStateFlow<List<RegionalPackageStatus>>(emptyList())
@@ -199,12 +232,15 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
     private var mapSearchJob: Job? = null
     private var routeSearchJob: Job? = null
+    private var routeExecutionJob: Job? = null
     private var viewportLoadJob: Job? = null
+    private var cameraIdleDebounceJob: Job? = null
     private var mapNearbyStopsJob: Job? = null
     private var mapScooterRoutingJob: Job? = null
     private var mapFallbackJob: Job? = null
     private var mapReverseGeocodeJob: Job? = null
     private var routeFallbackJob: Job? = null
+    private var startupFallbackJob: Job? = null
     private var lastLoadedTileKey: String? = null
     private var inFlightLoadKey: String? = null
     private var lastLoadedCenter: GeoPoint? = null
@@ -214,8 +250,53 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
     private var lastDetectedGpsRegionId: String? = null
     private var lastMapOsmStations: List<TransitStation> = emptyList()
 
+    // Startup GPS auto-centering state: prevents GPS from ever resetting the camera after user interaction or initial fix
+    private val cameraRequestCounter = AtomicLong(100L)
+    private var hasAutoCenteredOnLastKnown: Boolean = initialSyncGpsPoint != null
+    private var hasAutoCenteredOnGps: Boolean = false
+    private var userHasPannedMap: Boolean = false
+    private var hasRequestedStartupLocationPermission: Boolean = false
+    private var startupGpsInProgress: Boolean = false
+    private var awaitingStartupLastKnown: Boolean = initialSyncGpsPoint == null && hasLocationPermission(application)
+    private var startupHighAccuracyCts: CancellationTokenSource? = null
+    private var startupBalancedCts: CancellationTokenSource? = null
+
+    private data class SavedCameraPosition(
+        val center: GeoPoint,
+        val zoom: Double
+    )
+
+    companion object {
+        private const val STARTUP_GPS_ZOOM = 13.8
+        private const val DEFAULT_FALLBACK_ZOOM = 11.6
+        private const val SESSION_PREFS_NAME = "letzte_meile_session_state"
+        private const val KEY_HAS_CAMERA = "has_camera"
+        private const val KEY_CAMERA_LAT_BITS = "camera_lat_bits"
+        private const val KEY_CAMERA_LON_BITS = "camera_lon_bits"
+        private const val KEY_CAMERA_ZOOM_BITS = "camera_zoom_bits"
+        private const val KEY_ROUTE_START_PREFIX = "route_start_"
+        private const val KEY_ROUTE_DEST_PREFIX = "route_dest_"
+        private const val KEY_ROUTE_START_MODE = "route_start_mode"
+        private const val KEY_ROUTE_DEST_MODE = "route_dest_mode"
+    }
+
     init {
         refreshRegionalPackageStatuses()
+
+        if (_routeState.value.startLocation != null && _routeState.value.destinationLocation != null) {
+            executeGeographicRoute()
+        }
+
+        if (awaitingStartupLastKnown) {
+            // Safety fallback: if Fused lastLocation hasn't resolved quickly, load fallback overlay so map is never stuck empty
+            startupFallbackJob = viewModelScope.launch {
+                delay(700L)
+                if (awaitingStartupLastKnown) {
+                    awaitingStartupLastKnown = false
+                    ensureFallbackViewportLoadedIfNeeded()
+                }
+            }
+        }
 
         viewModelScope.launch {
             prefsRepo.lastPromptedRegionIdFlow.collect { storedRegionId ->
@@ -227,20 +308,29 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
         viewModelScope.launch {
             prefsRepo.mapDisplayPreferencesFlow.collect { displayPrefs ->
-                val transitChanged = lastObservedTransitMode == null ||
-                    displayPrefs.transitMode != lastObservedTransitMode
+                val prevMode = lastObservedTransitMode
+                val transitChanged = prevMode == null || displayPrefs.transitMode != prevMode
                 lastObservedTransitMode = displayPrefs.transitMode
                 _mapState.update { it.copy(displayPrefs = displayPrefs) }
-                if (transitChanged) {
+                if (transitChanged && !awaitingStartupLastKnown) {
                     val state = _mapState.value
-                    scheduleViewportTransitLoad(
-                        center = state.lastCameraCenter,
-                        zoom = state.lastCameraZoom,
-                        transitMode = displayPrefs.transitMode,
-                        forceReload = false
-                    )
-                    state.selectedTarget?.let { target ->
-                        fetchNearbyOsmStationsForMapTarget(target.location, displayPrefs.transitMode)
+                    val currentOverlay = state.dynamicOverlay
+                    val emptyGeoJson = """{"type":"FeatureCollection","features":[]}"""
+                    val needsBusFetch = displayPrefs.transitMode.includesBus &&
+                        (currentOverlay.busLinesGeoJson.isBlank() || currentOverlay.busLinesGeoJson == emptyGeoJson)
+
+                    // Only reload viewport transit if the new mode requires bus data that isn't loaded yet!
+                    // Otherwise, MapLibre layer visibility toggles immediately with zero CPU load & zero JNI GeoJSON rebuild.
+                    if (needsBusFetch) {
+                        scheduleViewportTransitLoad(
+                            center = state.lastCameraCenter,
+                            zoom = state.lastCameraZoom,
+                            transitMode = displayPrefs.transitMode,
+                            forceReload = false
+                        )
+                        state.selectedTarget?.let { target ->
+                            fetchNearbyOsmStationsForMapTarget(target.location, displayPrefs.transitMode)
+                        }
                     }
                 }
             }
@@ -255,6 +345,380 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 recalculateRouteBatteryWithProfile(profile)
             }
         }
+    }
+
+    override fun onCleared() {
+        cameraIdleDebounceJob?.cancel()
+        viewportLoadJob?.cancel()
+        startupHighAccuracyCts?.cancel()
+        startupBalancedCts?.cancel()
+        super.onCleared()
+    }
+
+    private fun nextCameraRequestId(): Long = cameraRequestCounter.incrementAndGet()
+
+    private fun loadSavedCameraPosition(): SavedCameraPosition? {
+        if (!sessionPrefs.getBoolean(KEY_HAS_CAMERA, false)) return null
+        val lat = Double.fromBits(sessionPrefs.getLong(KEY_CAMERA_LAT_BITS, 0L))
+        val lon = Double.fromBits(sessionPrefs.getLong(KEY_CAMERA_LON_BITS, 0L))
+        val zoom = Double.fromBits(sessionPrefs.getLong(KEY_CAMERA_ZOOM_BITS, 0L))
+        if (!lat.isFinite() || !lon.isFinite() || !zoom.isFinite()) return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0 || zoom !in 1.0..22.0) return null
+        return SavedCameraPosition(center = GeoPoint(lat, lon), zoom = zoom)
+    }
+
+    private fun persistCameraPosition(center: GeoPoint, zoom: Double) {
+        if (!center.latitude.isFinite() || !center.longitude.isFinite() || !zoom.isFinite()) return
+        if (center.latitude !in -90.0..90.0 || center.longitude !in -180.0..180.0 || zoom !in 1.0..22.0) return
+        sessionPrefs.edit()
+            .putBoolean(KEY_HAS_CAMERA, true)
+            .putLong(KEY_CAMERA_LAT_BITS, center.latitude.toRawBits())
+            .putLong(KEY_CAMERA_LON_BITS, center.longitude.toRawBits())
+            .putLong(KEY_CAMERA_ZOOM_BITS, zoom.toRawBits())
+            .apply()
+    }
+
+    private fun loadSavedRouteState(): RouteScreenUiState {
+        val start = readSavedSearchLocation(KEY_ROUTE_START_PREFIX)
+        val dest = readSavedSearchLocation(KEY_ROUTE_DEST_PREFIX)
+        val startMode = parseRouteTransitChoice(sessionPrefs.getString(KEY_ROUTE_START_MODE, null))
+        val destMode = parseRouteTransitChoice(sessionPrefs.getString(KEY_ROUTE_DEST_MODE, null))
+        return RouteScreenUiState(
+            startLocation = start,
+            destinationLocation = dest,
+            startQuery = start?.name.orEmpty(),
+            destinationQuery = dest?.name.orEmpty(),
+            startMode = startMode,
+            destinationMode = destMode
+        )
+    }
+
+    private fun persistRouteState(state: RouteScreenUiState) {
+        sessionPrefs.edit().apply {
+            writeSearchLocation(this, KEY_ROUTE_START_PREFIX, state.startLocation)
+            writeSearchLocation(this, KEY_ROUTE_DEST_PREFIX, state.destinationLocation)
+            putString(KEY_ROUTE_START_MODE, state.startMode.name)
+            putString(KEY_ROUTE_DEST_MODE, state.destinationMode.name)
+        }.apply()
+    }
+
+    private fun writeSearchLocation(
+        editor: SharedPreferences.Editor,
+        prefix: String,
+        location: SearchLocation?
+    ) {
+        if (location == null || !location.location.latitude.isFinite() || !location.location.longitude.isFinite()) {
+            editor.remove("${prefix}present")
+                .remove("${prefix}id")
+                .remove("${prefix}name")
+                .remove("${prefix}subtitle")
+                .remove("${prefix}lat_bits")
+                .remove("${prefix}lon_bits")
+                .remove("${prefix}station_id")
+            return
+        }
+        editor.putBoolean("${prefix}present", true)
+            .putString("${prefix}id", location.id)
+            .putString("${prefix}name", location.name)
+            .putString("${prefix}subtitle", location.subtitle)
+            .putLong("${prefix}lat_bits", location.location.latitude.toRawBits())
+            .putLong("${prefix}lon_bits", location.location.longitude.toRawBits())
+        if (location.stationId != null) {
+            editor.putString("${prefix}station_id", location.stationId)
+        } else {
+            editor.remove("${prefix}station_id")
+        }
+    }
+
+    private fun readSavedSearchLocation(prefix: String): SearchLocation? {
+        if (!sessionPrefs.getBoolean("${prefix}present", false)) return null
+        val id = sessionPrefs.getString("${prefix}id", null) ?: return null
+        val name = sessionPrefs.getString("${prefix}name", null) ?: return null
+        val subtitle = sessionPrefs.getString("${prefix}subtitle", "").orEmpty()
+        val lat = Double.fromBits(sessionPrefs.getLong("${prefix}lat_bits", 0L))
+        val lon = Double.fromBits(sessionPrefs.getLong("${prefix}lon_bits", 0L))
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        val stationId = sessionPrefs.getString("${prefix}station_id", null)
+        return SearchLocation(
+            id = id,
+            name = name,
+            subtitle = subtitle,
+            location = GeoPoint(lat, lon),
+            stationId = stationId
+        )
+    }
+
+    private fun parseRouteTransitChoice(raw: String?): RouteTransitChoice {
+        return RouteTransitChoice.entries.firstOrNull { it.name == raw } ?: RouteTransitChoice.SBAHN
+    }
+
+    private fun hasLocationPermission(context: Context): Boolean {
+        val fine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readSyncLastKnownLocation(context: Context): GeoPoint? {
+        if (!hasLocationPermission(context)) return null
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+            val providers = listOf(
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.PASSIVE_PROVIDER
+            )
+            var best: Location? = null
+            for (provider in providers) {
+                val loc = try {
+                    lm.getLastKnownLocation(provider)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (best == null || loc.time > best.time) {
+                    best = loc
+                }
+            }
+            best?.let { GeoPoint(it.latitude, it.longitude) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun onUserPannedMap() {
+        userHasPannedMap = true
+        cameraIdleDebounceJob?.cancel()
+        viewportLoadJob?.cancel()
+        _mapState.update { it.copy(isLoadingViewportTransit = false) }
+    }
+
+    fun consumeShouldRequestStartupLocationPermission(): Boolean {
+        if (hasRequestedStartupLocationPermission) return false
+        hasRequestedStartupLocationPermission = true
+        return true
+    }
+
+    fun onStartupLocationPermissionDenied() {
+        awaitingStartupLastKnown = false
+        startupFallbackJob?.cancel()
+        ensureFallbackViewportLoadedIfNeeded()
+    }
+
+    /**
+     * Startup GPS-first centering:
+     * 1. Immediately queries cached `lastLocation` and jumps the camera without delay.
+     * 2. In parallel waits for the first live GPS fix and auto-centers once (plus loads matching regional transit),
+     *    strictly suppressed if the user already panned the map or auto-centering already completed.
+     */
+    @SuppressLint("MissingPermission")
+    fun startStartupGpsCentering() {
+        val appContext = getApplication<Application>()
+        if (!hasLocationPermission(appContext)) return
+        if (hasAutoCenteredOnGps || userHasPannedMap || startupGpsInProgress) return
+
+        startupGpsInProgress = true
+        val client = try {
+            LocationServices.getFusedLocationProviderClient(appContext)
+        } catch (_: Exception) {
+            startupGpsInProgress = false
+            awaitingStartupLastKnown = false
+            ensureFallbackViewportLoadedIfNeeded()
+            return
+        }
+
+        // Branch 1: Instant lastKnownLocation -> jump camera without delay
+        try {
+            client.lastLocation
+                .addOnSuccessListener { loc ->
+                    awaitingStartupLastKnown = false
+                    startupFallbackJob?.cancel()
+                    if (loc != null) {
+                        onStartupLastKnownLocation(GeoPoint(loc.latitude, loc.longitude))
+                    } else {
+                        ensureFallbackViewportLoadedIfNeeded()
+                    }
+                }
+                .addOnFailureListener {
+                    awaitingStartupLastKnown = false
+                    startupFallbackJob?.cancel()
+                    ensureFallbackViewportLoadedIfNeeded()
+                }
+        } catch (_: Exception) {
+            awaitingStartupLastKnown = false
+            startupFallbackJob?.cancel()
+            ensureFallbackViewportLoadedIfNeeded()
+        }
+
+        // Branch 2: In parallel, wait for the first fresh live GPS fix
+        try {
+            startupHighAccuracyCts?.cancel()
+            val cts = CancellationTokenSource()
+            startupHighAccuracyCts = cts
+            val request = CurrentLocationRequest.Builder()
+                .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
+                .setMaxUpdateAgeMillis(15_000L)
+                .setDurationMillis(20_000L)
+                .build()
+
+            client.getCurrentLocation(request, cts.token)
+                .addOnSuccessListener { freshLoc ->
+                    if (freshLoc != null) {
+                        startupGpsInProgress = false
+                        onStartupFreshGpsFix(GeoPoint(freshLoc.latitude, freshLoc.longitude))
+                    } else {
+                        // Fallback to Wi-Fi/cell balanced fix (reliable indoors)
+                        requestBalancedStartupFix(client)
+                    }
+                }
+                .addOnFailureListener {
+                    requestBalancedStartupFix(client)
+                }
+                .addOnCanceledListener {
+                    startupGpsInProgress = false
+                }
+        } catch (_: Exception) {
+            startupGpsInProgress = false
+            ensureFallbackViewportLoadedIfNeeded()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestBalancedStartupFix(
+        client: com.google.android.gms.location.FusedLocationProviderClient
+    ) {
+        if (hasAutoCenteredOnGps || userHasPannedMap) {
+            startupGpsInProgress = false
+            return
+        }
+        try {
+            startupBalancedCts?.cancel()
+            val cts = CancellationTokenSource()
+            startupBalancedCts = cts
+            val request = CurrentLocationRequest.Builder()
+                .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+                .setMaxUpdateAgeMillis(30_000L)
+                .setDurationMillis(12_000L)
+                .build()
+            client.getCurrentLocation(request, cts.token)
+                .addOnSuccessListener { balancedLoc ->
+                    startupGpsInProgress = false
+                    if (balancedLoc != null) {
+                        onStartupFreshGpsFix(GeoPoint(balancedLoc.latitude, balancedLoc.longitude))
+                    } else {
+                        ensureFallbackViewportLoadedIfNeeded()
+                    }
+                }
+                .addOnFailureListener {
+                    startupGpsInProgress = false
+                    ensureFallbackViewportLoadedIfNeeded()
+                }
+                .addOnCanceledListener {
+                    startupGpsInProgress = false
+                }
+        } catch (_: Exception) {
+            startupGpsInProgress = false
+            ensureFallbackViewportLoadedIfNeeded()
+        }
+    }
+
+    private fun onStartupLastKnownLocation(point: GeoPoint) {
+        evaluateGpsRegion(point)
+        if (userHasPannedMap || hasAutoCenteredOnGps) {
+            _mapState.update { state ->
+                if (state.userLocation == null) state.copy(userLocation = point) else state
+            }
+            return
+        }
+
+        val prevCenter = _mapState.value.lastCameraCenter
+        val alreadyAtPoint = hasAutoCenteredOnLastKnown &&
+            GeoDistanceUtils.haversineKm(prevCenter, point) < 0.02
+        hasAutoCenteredOnLastKnown = true
+
+        _mapState.update { state ->
+            state.copy(
+                userLocation = point,
+                lastCameraCenter = point,
+                lastCameraZoom = STARTUP_GPS_ZOOM,
+                cameraMoveRequest = if (alreadyAtPoint) {
+                    state.cameraMoveRequest
+                } else {
+                    CameraMoveRequest(
+                        target = point,
+                        zoom = STARTUP_GPS_ZOOM,
+                        requestId = nextCameraRequestId(),
+                        animate = false
+                    )
+                }
+            )
+        }
+        persistCameraPosition(point, STARTUP_GPS_ZOOM)
+        scheduleViewportTransitLoad(
+            center = point,
+            zoom = STARTUP_GPS_ZOOM,
+            transitMode = _mapState.value.displayPrefs.transitMode,
+            forceReload = false
+        )
+    }
+
+    private fun onStartupFreshGpsFix(point: GeoPoint) {
+        evaluateGpsRegion(point)
+        if (userHasPannedMap || hasAutoCenteredOnGps) {
+            _mapState.update { it.copy(userLocation = point) }
+            return
+        }
+
+        val hadLastKnownCenter = hasAutoCenteredOnLastKnown
+        val prevCenter = _mapState.value.lastCameraCenter
+        val movedSignificantly = !hadLastKnownCenter ||
+            GeoDistanceUtils.haversineKm(prevCenter, point) >= 0.02
+
+        hasAutoCenteredOnGps = true
+        hasAutoCenteredOnLastKnown = true
+        awaitingStartupLastKnown = false
+        startupFallbackJob?.cancel()
+
+        _mapState.update { state ->
+            state.copy(
+                userLocation = point,
+                lastCameraCenter = point,
+                lastCameraZoom = STARTUP_GPS_ZOOM,
+                cameraMoveRequest = if (movedSignificantly) {
+                    CameraMoveRequest(
+                        target = point,
+                        zoom = STARTUP_GPS_ZOOM,
+                        requestId = nextCameraRequestId(),
+                        animate = hadLastKnownCenter
+                    )
+                } else {
+                    state.cameraMoveRequest
+                }
+            )
+        }
+        persistCameraPosition(point, STARTUP_GPS_ZOOM)
+        scheduleViewportTransitLoad(
+            center = point,
+            zoom = STARTUP_GPS_ZOOM,
+            transitMode = _mapState.value.displayPrefs.transitMode,
+            forceReload = false
+        )
+    }
+
+    private fun ensureFallbackViewportLoadedIfNeeded() {
+        if (lastLoadedCenter != null || viewportLoadJob?.isActive == true) return
+        val state = _mapState.value
+        scheduleViewportTransitLoad(
+            center = state.lastCameraCenter,
+            zoom = state.lastCameraZoom,
+            transitMode = state.displayPrefs.transitMode,
+            forceReload = false
+        )
     }
 
     // ---- Tab "Karte": Pure Single-Point Station Lookup & 4-State Network Toggle ----
@@ -272,28 +736,39 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
     fun selectTransitMode(mode: MapTransitMode) {
         viewModelScope.launch {
             prefsRepo.setTransitMode(mode)
+        }
+    }
+
+    fun setPerformanceMode(enabled: Boolean, markPromptShown: Boolean = true) {
+        viewModelScope.launch {
+            prefsRepo.setPerformanceMode(enabled = enabled, markPromptShown = markPromptShown)
             val state = _mapState.value
             scheduleViewportTransitLoad(
                 center = state.lastCameraCenter,
                 zoom = state.lastCameraZoom,
-                transitMode = mode,
-                forceReload = false
+                transitMode = state.displayPrefs.transitMode,
+                forceReload = true
             )
-            state.selectedTarget?.let { target ->
-                fetchNearbyOsmStationsForMapTarget(target.location, mode)
-            }
         }
     }
 
     fun onMapCameraIdle(center: GeoPoint, zoom: Double) {
         _mapState.update { it.copy(lastCameraCenter = center, lastCameraZoom = zoom) }
-        // IMPORTANT: Region switch detection is strictly decoupled from map panning (GPS-only)!
-        scheduleViewportTransitLoad(
-            center = center,
-            zoom = zoom,
-            transitMode = _mapState.value.displayPrefs.transitMode,
-            forceReload = false
-        )
+        if (!awaitingStartupLastKnown || userHasPannedMap) {
+            persistCameraPosition(center, zoom)
+        }
+        if (awaitingStartupLastKnown) return
+        cameraIdleDebounceJob?.cancel()
+        val debounceMs = if (_mapState.value.displayPrefs.performanceMode) 500L else 350L
+        cameraIdleDebounceJob = viewModelScope.launch {
+            delay(debounceMs)
+            scheduleViewportTransitLoad(
+                center = center,
+                zoom = zoom,
+                transitMode = _mapState.value.displayPrefs.transitMode,
+                forceReload = false
+            )
+        }
     }
 
     fun onMapBoundsChanged(bounds: MapBounds) {
@@ -649,11 +1124,13 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
         // 2. Instant zero-I/O RAM cache hit: apply immediately with zero debounce & zero loading indicator!
         val emptyGeoJson = """{"type":"FeatureCollection","features":[]}"""
+        val isPerfMode = _mapState.value.displayPrefs.performanceMode
         if (!forceReload) {
             val ramHit = overpassRepo.getRamCachedOverlay(
                 center = center,
                 needsBuses = fetchBuses,
-                requiredOfflineRegionId = matchedRegionalPkg?.localOverlayRegionId
+                requiredOfflineRegionId = matchedRegionalPkg?.localOverlayRegionId,
+                performanceMode = isPerfMode
             )
             if (ramHit?.overlay != null) {
                 viewportLoadJob?.cancel()
@@ -679,10 +1156,14 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
         viewportLoadJob?.cancel()
         inFlightLoadKey = effectiveKey
-        viewportLoadJob = viewModelScope.launch {
+        viewportLoadJob = viewModelScope.launch(Dispatchers.Default) {
             try {
                 // 3. PRIORITY: If inside a regional package (already downloaded) or saved Offline Region, load IMMEDIATELY!
-                val offlineMatch = overpassRepo.loadCoveringOfflineRegionOverlay(center, needsBuses = fetchBuses)
+                val offlineMatch = overpassRepo.loadCoveringOfflineRegionOverlay(
+                    center = center,
+                    needsBuses = fetchBuses,
+                    performanceMode = isPerfMode
+                )
                 if (offlineMatch != null) {
                     val isMvvHit = OverpassTransitRepository.isRegionalBundleRegionId(offlineMatch.first)
                     lastLoadedTileKey = if (isMvvHit) effectiveKey else "offline_${offlineMatch.first}_$tileKey"
@@ -708,7 +1189,8 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                     zoom = zoom,
                     needRail = needRail,
                     includeBuses = includeBuses,
-                    busOnlyMode = busOnlyMode
+                    busOnlyMode = busOnlyMode,
+                    performanceMode = isPerfMode
                 )
                 val overlay = result.overlay
                 if (overlay != null) {
@@ -746,29 +1228,59 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
         overlay: DynamicTransitOverlay,
         warningHint: String?
     ) {
+        val currentTarget = _mapState.value.selectedTarget
+        val currentProfile = scooterProfile.value
+        val currentMode = _mapState.value.displayPrefs.transitMode
+
         _mapState.update { state ->
-            val updatedNearest = state.selectedTarget?.let { target ->
+            val existingByStationId = state.nearestStationsToTarget.associateBy { it.station.id }
+            val recomputed = state.selectedTarget?.let { target ->
                 computeNearestStationsForActiveNetwork(
                     target = target.location,
                     discoveredStations = overlay.discoveredStations + lastMapOsmStations,
-                    transitMode = state.displayPrefs.transitMode,
-                    profile = scooterProfile.value
+                    transitMode = currentMode,
+                    profile = currentProfile
                 )
             } ?: state.nearestStationsToTarget
-            val updatedBattery = updatedNearest.firstOrNull()?.let { nearest ->
+
+            // CRITICAL: Preserve already-computed real street polylines & distances!
+            val merged = recomputed.map { item ->
+                val prev = existingByStationId[item.station.id]
+                if (prev != null && prev.routePath.size >= 2 && !prev.isOfflineEstimate) {
+                    item.copy(
+                        estimatedScooterKm = prev.estimatedScooterKm,
+                        estimatedScooterMinutes = GeoDistanceUtils.estimateScooterMinutes(prev.estimatedScooterKm, currentProfile),
+                        routePath = prev.routePath,
+                        isOfflineEstimate = false
+                    )
+                } else {
+                    item
+                }
+            }
+
+            val updatedBattery = merged.firstOrNull()?.let { nearest ->
                 BatteryRangeCalculator.assessRoundTrip(
                     firstMileKm = nearest.estimatedScooterKm,
                     lastMileKm = 0.0,
-                    profile = scooterProfile.value
+                    profile = currentProfile
                 )
             } ?: state.targetBatteryQuickCheck
             state.copy(
                 dynamicOverlay = overlay,
-                nearestStationsToTarget = updatedNearest,
+                nearestStationsToTarget = merged,
                 targetBatteryQuickCheck = if (state.selectedTarget != null) updatedBattery else null,
                 isLoadingViewportTransit = false,
                 transitWarningHint = warningHint
             )
+        }
+
+        // If top 3 nearest stations have missing street polylines, enrich them with real routes!
+        if (currentTarget != null) {
+            val currentNearest = _mapState.value.nearestStationsToTarget
+            val topThree = currentNearest.take(3)
+            if (topThree.isNotEmpty() && topThree.any { it.routePath.size < 2 }) {
+                enrichMapNearestWithStreetRoutes(currentTarget.location, currentNearest, currentProfile)
+            }
         }
     }
 
@@ -789,7 +1301,8 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
             downloadRegionalPackageIfConfigured(
                 regionId = regionId,
                 showConfirmation = true,
-                centerCameraIfOutside = true
+                centerCameraIfOutside = true,
+                respectGpsGuard = true
             )
         }
     }
@@ -884,7 +1397,8 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
     private suspend fun downloadRegionalPackageIfConfigured(
         regionId: String,
         showConfirmation: Boolean,
-        centerCameraIfOutside: Boolean = false
+        centerCameraIfOutside: Boolean = false,
+        respectGpsGuard: Boolean = false
     ) {
         val pkg = OverpassTransitRepository.getPackageForRegionId(regionId) ?: return
         val wasCachedLocally = overpassRepo.hasLocalPackageFor(pkg)
@@ -898,7 +1412,10 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
         result.fold(
             onSuccess = { (routesCount, stationsCount) ->
                 val st = _mapState.value
-                val shouldRecenter = centerCameraIfOutside && !pkg.bounds.contains(st.lastCameraCenter)
+                val blockedByGps = respectGpsGuard && (
+                    hasAutoCenteredOnGps || hasAutoCenteredOnLastKnown || userHasPannedMap || st.userLocation != null
+                    )
+                val shouldRecenter = centerCameraIfOutside && !blockedByGps && !pkg.bounds.contains(st.lastCameraCenter)
                 val targetCenter = if (shouldRecenter) pkg.bounds.center() else st.lastCameraCenter
                 val targetZoom = if (shouldRecenter) 11.4 else maxOf(st.lastCameraZoom, OverpassTransitRepository.MIN_RAIL_ZOOM)
 
@@ -907,9 +1424,14 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                         it.copy(
                             lastCameraCenter = targetCenter,
                             lastCameraZoom = targetZoom,
-                            cameraMoveRequest = CameraMoveRequest(targetCenter, targetZoom)
+                            cameraMoveRequest = CameraMoveRequest(
+                                target = targetCenter,
+                                zoom = targetZoom,
+                                requestId = nextCameraRequestId()
+                            )
                         )
                     }
+                    persistCameraPosition(targetCenter, targetZoom)
                 }
 
                 lastLoadedTileKey = null
@@ -952,17 +1474,31 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
         if (isRealGps) {
             evaluateGpsRegion(point)
         }
+        if (moveCamera) {
+            // Explicit GPS button action always centers and completes initial auto-centering
+            hasAutoCenteredOnGps = true
+            hasAutoCenteredOnLastKnown = true
+            awaitingStartupLastKnown = false
+            startupFallbackJob?.cancel()
+        }
         _mapState.update { state ->
             state.copy(
                 userLocation = if (isRealGps) point else state.userLocation,
                 lastCameraCenter = if (moveCamera) point else state.lastCameraCenter,
-                lastCameraZoom = if (moveCamera) 13.8 else state.lastCameraZoom,
+                lastCameraZoom = if (moveCamera) STARTUP_GPS_ZOOM else state.lastCameraZoom,
                 cameraMoveRequest = if (moveCamera && !selectAsMapTarget) {
-                    CameraMoveRequest(point, 13.8)
+                    CameraMoveRequest(
+                        target = point,
+                        zoom = STARTUP_GPS_ZOOM,
+                        requestId = nextCameraRequestId()
+                    )
                 } else {
                     state.cameraMoveRequest
                 }
             )
+        }
+        if (moveCamera) {
+            persistCameraPosition(point, STARTUP_GPS_ZOOM)
         }
         if (selectAsMapTarget) {
             mapReverseGeocodeJob?.cancel()
@@ -1043,6 +1579,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
         defaultRole: MapPointRole? = null,
         triggerStreetRoutes: Boolean = true
     ) {
+        userHasPannedMap = true
         val profile = scooterProfile.value
         val state = _mapState.value
         val resolvedRole = when {
@@ -1079,8 +1616,22 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 searchQuery = location.name,
                 searchSuggestions = emptyList(),
                 isSearching = false,
-                cameraMoveRequest = if (animateCamera) CameraMoveRequest(location.location, 13.8) else it.cameraMoveRequest
+                lastCameraCenter = if (animateCamera) location.location else it.lastCameraCenter,
+                lastCameraZoom = if (animateCamera) STARTUP_GPS_ZOOM else it.lastCameraZoom,
+                cameraMoveRequest = if (animateCamera) {
+                    CameraMoveRequest(
+                        target = location.location,
+                        zoom = STARTUP_GPS_ZOOM,
+                        requestId = nextCameraRequestId()
+                    )
+                } else {
+                    it.cameraMoveRequest
+                }
             )
+        }
+
+        if (animateCamera) {
+            persistCameraPosition(location.location, STARTUP_GPS_ZOOM)
         }
 
         scheduleViewportTransitLoad(
@@ -1145,22 +1696,29 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
         mapScooterRoutingJob = viewModelScope.launch {
             val topCandidates = candidates.take(3)
-            val routedTop = coroutineScope {
-                topCandidates.map { item ->
+            Log.i("ScooterRouting", "enrichMapNearestWithStreetRoutes: starting real routing for ${topCandidates.size} legs from $targetPoint")
+            val routedLegs = coroutineScope {
+                topCandidates.mapIndexed { index, item ->
                     async {
+                        if (index > 0) {
+                            delay(index * 150L) // Stagger to respect OSRM fair-use policy and prevent 429 rate limits
+                        }
                         val leg = bikeRoutingRepo.routeScooterLeg(
                             from = targetPoint,
                             to = item.station.location,
                             profile = profile
                         )
-                        item.copy(
-                            estimatedScooterKm = leg.distanceKm,
-                            estimatedScooterMinutes = leg.durationMinutes,
-                            routePath = leg.path,
-                            isOfflineEstimate = leg.isOfflineEstimate
-                        )
+                        Pair(item, leg)
                     }
                 }.awaitAll()
+            }
+            val routedTop = routedLegs.map { (item, leg) ->
+                item.copy(
+                    estimatedScooterKm = leg.distanceKm,
+                    estimatedScooterMinutes = leg.durationMinutes,
+                    routePath = leg.path,
+                    isOfflineEstimate = leg.isOfflineEstimate
+                )
             }.sortedBy { it.estimatedScooterKm }
 
             val remaining = candidates.drop(3)
@@ -1168,7 +1726,8 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
             val currentState = _mapState.value
             val currentTarget = currentState.selectedTarget ?: return@launch
-            if (GeoDistanceUtils.haversineKm(currentTarget.location, targetPoint) > 0.02) return@launch
+            // Allow road-snapped target shifts up to 350m without dropping the real street route geometry!
+            if (GeoDistanceUtils.haversineKm(currentTarget.location, targetPoint) > 0.35) return@launch
 
             val prevSelectedId = currentState.nearestStationsToTarget
                 .getOrNull(currentState.selectedStationIndex)?.station?.id
@@ -1178,6 +1737,36 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 0
             }
             val activeOption = combined.getOrNull(preservedIdx) ?: combined.firstOrNull()
+            val activeLeg = routedLegs.firstOrNull { it.first.station.id == activeOption?.station?.id }?.second
+
+            // Automatic road-snapping from routing result (Snapped Waypoint):
+            val snappedRoadPoint = activeLeg?.snappedOrigin?.point
+                ?: activeOption?.routePath?.firstOrNull()
+            val snapDistMeters = if (snappedRoadPoint != null) {
+                GeoDistanceUtils.haversineKm(targetPoint, snappedRoadPoint) * 1000.0
+            } else {
+                Double.MAX_VALUE
+            }
+            val shouldSnapMarker = snappedRoadPoint != null &&
+                snapDistMeters <= ScooterBikeRoutingRepository.MAX_SNAP_RADIUS_METERS &&
+                GeoDistanceUtils.haversineKm(currentTarget.location, snappedRoadPoint) > 0.002
+
+            val snappedRoadName = activeLeg?.snappedOrigin?.roadName?.takeIf { it.isNotBlank() }
+            val effectiveTarget = if (shouldSnapMarker) {
+                currentTarget.copy(
+                    location = snappedRoadPoint,
+                    name = snappedRoadName ?: currentTarget.name
+                )
+            } else {
+                currentTarget
+            }
+
+            val realCount = routedTop.count { it.routePath.size >= 2 }
+            Log.i(
+                "ScooterRouting",
+                "enrichMapNearestWithStreetRoutes: $realCount of ${topCandidates.size} routes got real paths. shouldSnapMarker=$shouldSnapMarker, snappedPoint=$snappedRoadPoint, roadName=$snappedRoadName (dist=${snapDistMeters.toInt()}m)"
+            )
+
             val nearestLegKm = activeOption?.estimatedScooterKm ?: 0.0
             val updatedBattery = BatteryRangeCalculator.assessRoundTrip(
                 firstMileKm = nearestLegKm,
@@ -1187,10 +1776,18 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
             _mapState.update { state ->
                 val isCurrentQuickStart = state.quickRouteStart != null &&
-                    GeoDistanceUtils.haversineKm(state.quickRouteStart.location, currentTarget.location) < 0.025
+                    GeoDistanceUtils.haversineKm(state.quickRouteStart.location, currentTarget.location) < 0.05
                 val isCurrentQuickDest = state.quickRouteDestination != null &&
-                    GeoDistanceUtils.haversineKm(state.quickRouteDestination.location, currentTarget.location) < 0.025
+                    GeoDistanceUtils.haversineKm(state.quickRouteDestination.location, currentTarget.location) < 0.05
                 state.copy(
+                    selectedTarget = effectiveTarget,
+                    searchQuery = if (shouldSnapMarker && snappedRoadName != null) {
+                        snappedRoadName
+                    } else {
+                        state.searchQuery
+                    },
+                    quickRouteStart = if (isCurrentQuickStart) effectiveTarget else state.quickRouteStart,
+                    quickRouteDestination = if (isCurrentQuickDest) effectiveTarget else state.quickRouteDestination,
                     nearestStationsToTarget = combined,
                     selectedStationIndex = preservedIdx,
                     quickRouteStartStation = if (isCurrentQuickStart && activeOption != null) {
@@ -1207,7 +1804,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
             evaluateMapBatteryFallback(
-                target = currentTarget,
+                target = effectiveTarget,
                 nearest = activeOption,
                 batteryCheck = updatedBattery,
                 transitMode = _mapState.value.displayPrefs.transitMode,
@@ -1226,74 +1823,29 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
             state.quickRouteDestination != null && state.quickRouteStart == null -> MapPointRole.START
             else -> MapPointRole.START
         }
-        // Show pin immediately at tapped point; defer street routing briefly until async Snap-to-Road finishes
+        // Show pin immediately at tapped point and trigger real street routing immediately
         selectMapTarget(
             location = customTarget,
             animateCamera = false,
             defaultRole = pickedDefaultRole,
-            triggerStreetRoutes = false
+            triggerStreetRoutes = true
         )
         mapReverseGeocodeJob = viewModelScope.launch {
-            // 1. Snap tapped point onto nearest bikeable/drivable road within 130m (silent fallback if offline/too far)
-            val snapped = withTimeoutOrNull(2600L) {
-                bikeRoutingRepo.snapToNearestRoad(
-                    point = point,
-                    maxRadiusMeters = ScooterBikeRoutingRepository.MAX_SNAP_RADIUS_METERS
-                )
-            }
-            if (_mapState.value.selectedTarget?.id != customTarget.id) return@launch
-
-            val effectivePoint = snapped?.point ?: point
-            if (snapped != null) {
-                val snappedPlaceholder = buildLocationFromPoint(
-                    point = effectivePoint,
-                    preservedId = customTarget.id,
-                    preferredName = snapped.roadName
-                )
-                _mapState.update { st ->
-                    val updatedSelected = if (st.selectedTarget?.id == customTarget.id) snappedPlaceholder else st.selectedTarget
-                    val updatedQuery = if (st.selectedTarget?.id == customTarget.id) snappedPlaceholder.name else st.searchQuery
-                    val updatedQuickStart = if (st.quickRouteStart?.id == customTarget.id) snappedPlaceholder else st.quickRouteStart
-                    val updatedQuickDest = if (st.quickRouteDestination?.id == customTarget.id) snappedPlaceholder else st.quickRouteDestination
-                    st.copy(
-                        selectedTarget = updatedSelected,
-                        searchQuery = updatedQuery,
-                        quickRouteStart = updatedQuickStart,
-                        quickRouteDestination = updatedQuickDest
-                    )
-                }
-                // Recompute station distances & real street routes starting seamlessly from the snapped road coordinate
-                recalculateMapNearestWithProfile(
-                    profile = scooterProfile.value,
-                    transitMode = _mapState.value.displayPrefs.transitMode,
-                    refreshRoutes = true,
-                    discardCachedPaths = true
-                )
-            } else {
-                // Offline, timeout, or > 130m away: keep original tapped point cleanly and run street routing from it
-                enrichMapNearestWithStreetRoutes(
-                    targetPoint = point,
-                    candidates = _mapState.value.nearestStationsToTarget,
-                    profile = scooterProfile.value
-                )
-            }
-
-            // 2. Reverse-geocode the final (snapped or original) coordinate so address & coordinates match everywhere
+            // Reverse-geocode address in parallel so street/city details are populated
             val resolved = resolvePointLocation(
-                point = effectivePoint,
-                preservedId = customTarget.id,
-                fallbackRoadName = snapped?.roadName
+                point = point,
+                preservedId = customTarget.id
             )
             _mapState.update { st ->
-                val updatedSelected = if (st.selectedTarget?.id == customTarget.id) resolved else st.selectedTarget
-                val updatedQuery = if (st.selectedTarget?.id == customTarget.id) resolved.name else st.searchQuery
-                val updatedQuickStart = if (st.quickRouteStart?.id == customTarget.id) resolved else st.quickRouteStart
-                val updatedQuickDest = if (st.quickRouteDestination?.id == customTarget.id) resolved else st.quickRouteDestination
+                val currentSel = st.selectedTarget
+                if (currentSel?.id != customTarget.id) return@update st
+                val updatedSelected = currentSel.copy(
+                    name = if (currentSel.name.startsWith("Punkt nahe") || currentSel.name == "Kartenpunkt") resolved.name else currentSel.name,
+                    subtitle = resolved.subtitle
+                )
                 st.copy(
                     selectedTarget = updatedSelected,
-                    searchQuery = updatedQuery,
-                    quickRouteStart = updatedQuickStart,
-                    quickRouteDestination = updatedQuickDest
+                    searchQuery = if (st.searchQuery == customTarget.name) updatedSelected.name else st.searchQuery
                 )
             }
         }
@@ -1493,6 +2045,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 fieldSuggestions = emptyList()
             )
         }
+        persistRouteState(_routeState.value)
         executeGeographicRoute()
     }
 
@@ -1605,6 +2158,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
         }
+        persistRouteState(_routeState.value)
     }
 
     fun setRouteLocationFromMap(field: RouteSearchField, location: SearchLocation) {
@@ -1730,6 +2284,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
         }
+        persistRouteState(_routeState.value)
         if (_routeState.value.startLocation != null && _routeState.value.destinationLocation != null) {
             executeGeographicRoute()
         }
@@ -1737,6 +2292,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setRouteStartMode(mode: RouteTransitChoice) {
         _routeState.update { it.copy(startMode = mode, preferredOriginStation = null) }
+        persistRouteState(_routeState.value)
         if (_routeState.value.startLocation != null && _routeState.value.destinationLocation != null) {
             executeGeographicRoute()
         }
@@ -1744,6 +2300,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setRouteDestinationMode(mode: RouteTransitChoice) {
         _routeState.update { it.copy(destinationMode = mode, preferredDestinationStation = null) }
+        persistRouteState(_routeState.value)
         if (_routeState.value.startLocation != null && _routeState.value.destinationLocation != null) {
             executeGeographicRoute()
         }
@@ -1768,6 +2325,7 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
                 fieldSuggestions = emptyList()
             )
         }
+        persistRouteState(_routeState.value)
         if (_routeState.value.startLocation != null && _routeState.value.destinationLocation != null) {
             executeGeographicRoute()
         }
@@ -1792,7 +2350,8 @@ class LetzteMeileViewModel(application: Application) : AndroidViewModel(applicat
         val start = current.startLocation ?: return
         val dest = current.destinationLocation ?: return
         routeFallbackJob?.cancel()
-        viewModelScope.launch {
+        routeExecutionJob?.cancel()
+        routeExecutionJob = viewModelScope.launch {
             _routeState.update {
                 it.copy(
                     routingStatus = RoutingStatus.Loading,

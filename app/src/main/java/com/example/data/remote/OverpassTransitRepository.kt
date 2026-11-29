@@ -157,8 +157,8 @@ class OverpassTransitRepository(
         const val MVV_BUNDLE_URL = "${REGIONAL_BASE_URL}mvv_transit.json"
         const val MVV_LOCAL_REGION_ID = "regional_bundle_mvv"
         private const val MAX_REGIONAL_BUNDLE_BYTES = 512L * 1024L * 1024L
-        private const val MAX_RAM_CACHE_ENTRIES = 12
-        private const val MAX_PARSED_BUNDLES_IN_RAM = 2
+        private const val MAX_RAM_CACHE_ENTRIES = 4
+        private const val MAX_PARSED_BUNDLES_IN_RAM = 1
 
         val MVV_BOUNDS = MapBounds(
             south = 47.65,
@@ -452,7 +452,8 @@ class OverpassTransitRepository(
         val includesBuses: Boolean,
         val fromOfflineRegionId: String?,
         val overlay: DynamicTransitOverlay,
-        val cachedAt: Long
+        val cachedAt: Long,
+        val performanceMode: Boolean = false
     )
 
     private val ramCacheLock = Any()
@@ -954,11 +955,16 @@ class OverpassTransitRepository(
         }
     }
 
-    private fun buildRegionalOverlay(bundle: ParsedMvvBundle, center: GeoPoint): DynamicTransitOverlay {
+    private suspend fun buildRegionalOverlay(
+        bundle: ParsedMvvBundle,
+        center: GeoPoint,
+        performanceMode: Boolean = false
+    ): DynamicTransitOverlay {
         return OverpassStreamCodec.buildDynamicOverlay(
             allRoutes = bundle.routes,
             focusCenter = center,
-            extraBusStops = bundle.standaloneBusStops
+            extraBusStops = bundle.standaloneBusStops,
+            performanceMode = performanceMode
         )
     }
 
@@ -1032,13 +1038,15 @@ class OverpassTransitRepository(
     fun getRamCachedOverlay(
         center: GeoPoint,
         needsBuses: Boolean,
-        requiredOfflineRegionId: String? = null
+        requiredOfflineRegionId: String? = null,
+        performanceMode: Boolean = false
     ): ViewportTransitResult? {
         val now = System.currentTimeMillis()
         synchronized(ramCacheLock) {
             for (i in ramCache.indices.reversed()) {
                 val entry = ramCache[i]
                 if (now - entry.cachedAt >= ttlMillis) continue
+                if (entry.performanceMode != performanceMode) continue
                 if (needsBuses && !entry.includesBuses) continue
                 if (requiredOfflineRegionId != null && entry.fromOfflineRegionId != requiredOfflineRegionId) continue
                 if (entry.bounds.contains(center)) {
@@ -1057,14 +1065,16 @@ class OverpassTransitRepository(
         bounds: MapBounds,
         includesBuses: Boolean,
         fromOfflineRegionId: String?,
-        overlay: DynamicTransitOverlay
+        overlay: DynamicTransitOverlay,
+        performanceMode: Boolean = false
     ) {
         val entry = RamCachedOverlay(
             bounds = bounds,
             includesBuses = includesBuses,
             fromOfflineRegionId = fromOfflineRegionId,
             overlay = overlay,
-            cachedAt = System.currentTimeMillis()
+            cachedAt = System.currentTimeMillis(),
+            performanceMode = performanceMode
         )
         synchronized(ramCacheLock) {
             if (ramCache.size >= MAX_RAM_CACHE_ENTRIES) {
@@ -1075,8 +1085,8 @@ class OverpassTransitRepository(
     }
 
     private fun bufferedBoundsAround(center: GeoPoint, includesBuses: Boolean): MapBounds {
-        val halfLat = if (includesBuses) 0.010 else 0.036
-        val halfLon = if (includesBuses) 0.015 else 0.052
+        val halfLat = if (includesBuses) 0.035 else 0.050
+        val halfLon = if (includesBuses) 0.050 else 0.070
         return MapBounds(
             south = center.latitude - halfLat,
             west = center.longitude - halfLon,
@@ -1096,19 +1106,21 @@ class OverpassTransitRepository(
      */
     suspend fun loadCoveringOfflineRegionOverlay(
         center: GeoPoint,
-        needsBuses: Boolean = false
+        needsBuses: Boolean = false,
+        performanceMode: Boolean = false
     ): Pair<String, DynamicTransitOverlay>? = withContext(Dispatchers.IO) {
         // STRICT REGIONAL PACKAGE PRIORITY: Inside any configured regional package, serve exclusively from local JSON!
         val regionalPkg = findPackageForPoint(center)
         if (regionalPkg != null) {
             val bundle = ensurePackageLoaded(regionalPkg, allowNetworkDownload = false) ?: return@withContext null
-            val overlay = buildRegionalOverlay(bundle, center)
+            val overlay = buildRegionalOverlay(bundle, center, performanceMode = performanceMode)
             if (overlay.hasAnyFeatures()) {
                 putRamCache(
                     bounds = bufferedBoundsAround(center, includesBuses = true),
                     includesBuses = true,
                     fromOfflineRegionId = regionalPkg.localOverlayRegionId,
-                    overlay = overlay
+                    overlay = overlay,
+                    performanceMode = performanceMode
                 )
                 return@withContext regionalPkg.localOverlayRegionId to overlay
             }
@@ -1126,21 +1138,21 @@ class OverpassTransitRepository(
         for (region in offlineRegions) {
             val pinned = tileDao.getTile(region.transitCacheKey) ?: continue
             if (!OverpassStreamCodec.hasUsableCachedData(pinned.payloadJson)) continue
-            val routes = OverpassStreamCodec.parseCachedRoutesList(pinned.payloadJson, maxRoutes = 1200)
+            val routes = OverpassStreamCodec.parseCachedRoutesList(pinned.payloadJson, maxRoutes = if (performanceMode) 600 else 1200)
             if (routes.isEmpty()) continue
 
             val offlineBusStops = loadNearbyOfflineBusStops(region.stopsCacheKey, center)
             val hasNearbyBuses = OverpassStreamCodec.hasBusRouteNear(routes, center, maxDistKm = 6.5)
 
             if (!needsBuses || hasNearbyBuses) {
-                val overlay = OverpassStreamCodec.buildDynamicOverlay(routes, center, offlineBusStops)
+                val overlay = OverpassStreamCodec.buildDynamicOverlay(routes, center, offlineBusStops, performanceMode = performanceMode)
                 if (overlay.hasAnyFeatures()) {
                     val ramBounds = if (needsBuses) {
                         bufferedBoundsAround(center, includesBuses = true)
                     } else {
                         MapBounds(region.south, region.west, region.north, region.east)
                     }
-                    putRamCache(ramBounds, includesBuses = hasNearbyBuses, fromOfflineRegionId = region.id, overlay = overlay)
+                    putRamCache(ramBounds, includesBuses = hasNearbyBuses, fromOfflineRegionId = region.id, overlay = overlay, performanceMode = performanceMode)
                     return@withContext region.id to overlay
                 }
             } else {
@@ -1151,14 +1163,16 @@ class OverpassTransitRepository(
                     val mergedOverlay = OverpassStreamCodec.buildDynamicOverlay(
                         allRoutes = routes + supBusRoutes,
                         focusCenter = center,
-                        extraBusStops = offlineBusStops + supBusStops
+                        extraBusStops = offlineBusStops + supBusStops,
+                        performanceMode = performanceMode
                     )
                     if (mergedOverlay.hasAnyFeatures()) {
                         putRamCache(
                             bounds = bufferedBoundsAround(center, includesBuses = supBusRoutes.isNotEmpty()),
                             includesBuses = supBusRoutes.isNotEmpty(),
                             fromOfflineRegionId = region.id,
-                            overlay = mergedOverlay
+                            overlay = mergedOverlay,
+                            performanceMode = performanceMode
                         )
                         return@withContext region.id to mergedOverlay
                     }
@@ -1228,7 +1242,8 @@ class OverpassTransitRepository(
         zoom: Double,
         needRail: Boolean,
         includeBuses: Boolean,
-        busOnlyMode: Boolean = false
+        busOnlyMode: Boolean = false,
+        performanceMode: Boolean = false
     ): ViewportTransitResult = withContext(Dispatchers.IO) {
         if (zoom < MIN_RAIL_ZOOM) return@withContext ViewportTransitResult(overlay = null)
 
@@ -1238,17 +1253,19 @@ class OverpassTransitRepository(
             getRamCachedOverlay(
                 center = center,
                 needsBuses = true,
-                requiredOfflineRegionId = regionalPkg.localOverlayRegionId
+                requiredOfflineRegionId = regionalPkg.localOverlayRegionId,
+                performanceMode = performanceMode
             )?.let { return@withContext it }
             val bundle = ensurePackageLoaded(regionalPkg, allowNetworkDownload = true)
             if (bundle != null) {
-                val overlay = buildRegionalOverlay(bundle, center)
+                val overlay = buildRegionalOverlay(bundle, center, performanceMode = performanceMode)
                 if (overlay.hasAnyFeatures()) {
                     putRamCache(
                         bounds = bufferedBoundsAround(center, includesBuses = true),
                         includesBuses = true,
                         fromOfflineRegionId = regionalPkg.localOverlayRegionId,
-                        overlay = overlay
+                        overlay = overlay,
+                        performanceMode = performanceMode
                     )
                     return@withContext ViewportTransitResult(
                         overlay = overlay,
@@ -1280,7 +1297,7 @@ class OverpassTransitRepository(
         val online = NetworkConnectivityHelper.isOnline(context)
 
         // 0. PRIORITY 0: Instant RAM cache (eliminates redundant reloads on small pans)
-        getRamCachedOverlay(center, fetchBuses)?.let { return@withContext it }
+        getRamCachedOverlay(center, fetchBuses, performanceMode = performanceMode)?.let { return@withContext it }
 
         // 1. PRIORITY 1: Saved Offline Regions covering this coordinate
         val offlineRegions = try {
@@ -1291,21 +1308,21 @@ class OverpassTransitRepository(
         for (region in offlineRegions) {
             val pinned = tileDao.getTile(region.transitCacheKey) ?: continue
             if (!OverpassStreamCodec.hasUsableCachedData(pinned.payloadJson)) continue
-            val offlineRoutes = OverpassStreamCodec.parseCachedRoutesList(pinned.payloadJson, maxRoutes = 1200)
+            val offlineRoutes = OverpassStreamCodec.parseCachedRoutesList(pinned.payloadJson, maxRoutes = if (performanceMode) 600 else 1200)
             if (offlineRoutes.isEmpty()) continue
 
             val offlineBusStops = loadNearbyOfflineBusStops(region.stopsCacheKey, center)
             val hasNearbyBuses = OverpassStreamCodec.hasBusRouteNear(offlineRoutes, center, maxDistKm = 6.5)
 
             if (!fetchBuses || hasNearbyBuses) {
-                val overlay = OverpassStreamCodec.buildDynamicOverlay(offlineRoutes, center, offlineBusStops)
+                val overlay = OverpassStreamCodec.buildDynamicOverlay(offlineRoutes, center, offlineBusStops, performanceMode = performanceMode)
                 if (overlay.hasAnyFeatures()) {
                     val ramBounds = if (fetchBuses) {
                         bufferedBoundsAround(center, includesBuses = true)
                     } else {
                         MapBounds(region.south, region.west, region.north, region.east)
                     }
-                    putRamCache(ramBounds, includesBuses = hasNearbyBuses, fromOfflineRegionId = region.id, overlay = overlay)
+                    putRamCache(ramBounds, includesBuses = hasNearbyBuses, fromOfflineRegionId = region.id, overlay = overlay, performanceMode = performanceMode)
                     return@withContext ViewportTransitResult(
                         overlay = overlay,
                         fromOfflineRegionId = region.id,
@@ -1320,13 +1337,15 @@ class OverpassTransitRepository(
                     val overlay = OverpassStreamCodec.buildDynamicOverlay(
                         allRoutes = offlineRoutes + cachedSupBus,
                         focusCenter = center,
-                        extraBusStops = offlineBusStops + cachedSupStops
+                        extraBusStops = offlineBusStops + cachedSupStops,
+                        performanceMode = performanceMode
                     )
                     putRamCache(
                         bounds = bufferedBoundsAround(center, includesBuses = cachedSupBus.isNotEmpty()),
                         includesBuses = cachedSupBus.isNotEmpty(),
                         fromOfflineRegionId = region.id,
-                        overlay = overlay
+                        overlay = overlay,
+                        performanceMode = performanceMode
                     )
                     return@withContext ViewportTransitResult(
                         overlay = overlay,
@@ -1345,13 +1364,15 @@ class OverpassTransitRepository(
                 val mergedOverlay = OverpassStreamCodec.buildDynamicOverlay(
                     allRoutes = offlineRoutes + fetchedRoutes,
                     focusCenter = center,
-                    extraBusStops = offlineBusStops + fetchedStops
+                    extraBusStops = offlineBusStops + fetchedStops,
+                    performanceMode = performanceMode
                 )
                 putRamCache(
                     bounds = bufferedBoundsAround(center, includesBuses = fetchedRoutes.isNotEmpty()),
                     includesBuses = fetchedRoutes.isNotEmpty(),
                     fromOfflineRegionId = region.id,
-                    overlay = mergedOverlay
+                    overlay = mergedOverlay,
+                    performanceMode = performanceMode
                 )
                 val warn = if (fetchedBus.first == null) {
                     "Regionale Buslinien wegen API-Zeitlimit nicht geladen – Offline-Bahnnetz bleibt aktiv."
@@ -1378,17 +1399,18 @@ class OverpassTransitRepository(
             }
         }
         if (validExactTile != null && (now - validExactTile.fetchedAt < ttlMillis || !online)) {
-            val cachedRoutes = OverpassStreamCodec.parseCachedRoutesList(validExactTile.payloadJson, maxRoutes = 1200)
+            val cachedRoutes = OverpassStreamCodec.parseCachedRoutesList(validExactTile.payloadJson, maxRoutes = if (performanceMode) 600 else 1200)
             val cachedStops = if (fetchBuses) loadCachedSupplementBusStops(center, now, online) else emptyList()
             val needsBusRefresh = fetchBuses && online && !OverpassStreamCodec.hasBusRouteNear(cachedRoutes, center, maxDistKm = 6.5)
             if (cachedRoutes.isNotEmpty() && !needsBusRefresh) {
-                val parsed = OverpassStreamCodec.buildDynamicOverlay(cachedRoutes, center, cachedStops)
+                val parsed = OverpassStreamCodec.buildDynamicOverlay(cachedRoutes, center, cachedStops, performanceMode = performanceMode)
                 if (parsed.hasAnyFeatures()) {
                     putRamCache(
                         bounds = bufferedBoundsAround(center, includesBuses = fetchBuses),
                         includesBuses = fetchBuses,
                         fromOfflineRegionId = null,
-                        overlay = parsed
+                        overlay = parsed,
+                        performanceMode = performanceMode
                     )
                     return@withContext ViewportTransitResult(overlay = parsed, fromLocalCache = true)
                 }
@@ -1400,7 +1422,7 @@ class OverpassTransitRepository(
             val fallbackTile = validExactTile
                 ?: tileDao.getTile(railKey)?.takeIf { OverpassStreamCodec.hasUsableCachedData(it.payloadJson) }
             val parsedFallback = fallbackTile?.let {
-                OverpassStreamCodec.parseCachedRoutesToOverlay(it.payloadJson, center)
+                OverpassStreamCodec.parseCachedRoutesToOverlay(it.payloadJson, center, performanceMode = performanceMode)
             }
             return@withContext ViewportTransitResult(
                 overlay = parsedFallback,
@@ -1476,7 +1498,7 @@ class OverpassTransitRepository(
 
         if (combinedRoutes.isEmpty() && busStops.isEmpty()) {
             val staleOverlay = validExactTile?.let {
-                OverpassStreamCodec.parseCachedRoutesToOverlay(it.payloadJson, center)
+                OverpassStreamCodec.parseCachedRoutesToOverlay(it.payloadJson, center, performanceMode = performanceMode)
             }
             val hint = if (busFailed || railFailed) {
                 "ÖPNV-Abfrage teilweise fehlgeschlagen – alte Daten bleiben erhalten."
@@ -1490,13 +1512,14 @@ class OverpassTransitRepository(
             )
         }
 
-        val overlay = OverpassStreamCodec.buildDynamicOverlay(combinedRoutes, center, busStops)
+        val overlay = OverpassStreamCodec.buildDynamicOverlay(combinedRoutes, center, busStops, performanceMode = performanceMode)
         val hasActualBusLines = fetchBuses && !busFailed && !busRoutes.isNullOrEmpty()
         putRamCache(
             bounds = bufferedBoundsAround(center, includesBuses = hasActualBusLines),
             includesBuses = hasActualBusLines,
             fromOfflineRegionId = null,
-            overlay = overlay
+            overlay = overlay,
+            performanceMode = performanceMode
         )
 
         // Write ULTRA-COMPACT serialized routes/stops to Room ONLY with verified non-empty data

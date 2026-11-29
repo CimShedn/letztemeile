@@ -128,12 +128,18 @@ import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import java.util.Locale
 
+private enum class LocationPermissionReason {
+    STARTUP,
+    GPS_BUTTON
+}
+
 @Composable
 fun MapScreen(
     uiState: MapScreenUiState,
     scooterProfile: ScooterProfile,
     preferredMapsApp: PreferredMapsApp,
     favorites: List<FavoritePlaceEntity>,
+    initialSetupCompleted: Boolean?,
     onOpenDrawer: () -> Unit,
     onSearchQueryChanged: (String) -> Unit,
     onClearSearch: () -> Unit,
@@ -142,12 +148,15 @@ fun MapScreen(
     onMapPointPicked: (GeoPoint) -> Unit,
     onMapCameraIdle: (GeoPoint, Double) -> Unit,
     onMapBoundsChanged: (MapBounds) -> Unit,
+    onUserMapInteraction: () -> Unit,
     onCameraMoveHandled: () -> Unit,
     onToggleDayNightMap: (currentlyDark: Boolean) -> Unit,
     onCycleTransitMode: () -> Unit,
     onSelectTransitMode: (MapTransitMode) -> Unit,
     onUserLocationFound: (GeoPoint, Boolean) -> Unit,
-    onSilentGpsLocationFound: (GeoPoint) -> Unit,
+    onStartStartupGps: () -> Unit,
+    onShouldRequestStartupLocationPermission: () -> Boolean,
+    onStartupLocationPermissionDenied: () -> Unit,
     onOpenBatterySheet: () -> Unit,
     onToggleFavorite: (SearchLocation) -> Unit,
     onSelectStationOption: (Int) -> Unit,
@@ -172,8 +181,39 @@ fun MapScreen(
         isPointCardMinimized = true
     }
 
-    // Silent one-time GPS region check on app start if location permission is already granted
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    var pendingPermissionReason by remember { mutableStateOf(LocationPermissionReason.STARTUP) }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        when (pendingPermissionReason) {
+            LocationPermissionReason.STARTUP -> {
+                if (granted) {
+                    locationErrorHint = null
+                    onStartStartupGps()
+                } else {
+                    onStartupLocationPermissionDenied()
+                }
+            }
+            LocationPermissionReason.GPS_BUTTON -> {
+                if (granted) {
+                    locationErrorHint = null
+                    fetchLastKnownLocation(context) { point ->
+                        val fallback = uiState.userLocation ?: GeoDistanceUtils.MUNICH_CENTER
+                        onUserLocationFound(point ?: fallback, point != null || uiState.userLocation != null)
+                    }
+                } else {
+                    locationErrorHint = "Standort abgelehnt – tippe auf die Karte oder nutze die Suche."
+                }
+            }
+        }
+    }
+
+    // GPS-first startup: immediately center on lastKnownLocation + wait for first fresh GPS fix if permitted;
+    // otherwise request location permission once after onboarding finishes (Munich remains last-resort fallback).
+    LaunchedEffect(initialSetupCompleted) {
         val fineGranted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.ACCESS_FINE_LOCATION
@@ -183,26 +223,15 @@ fun MapScreen(
             Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         if (fineGranted || coarseGranted) {
-            fetchLastKnownLocation(context) { realPoint ->
-                if (realPoint != null) {
-                    onSilentGpsLocationFound(realPoint)
-                }
-            }
-        }
-    }
-
-    val locationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) {
-            locationErrorHint = null
-            fetchLastKnownLocation(context) { point ->
-                onUserLocationFound(point ?: GeoDistanceUtils.MUNICH_CENTER, point != null)
-            }
-        } else {
-            locationErrorHint = "Standort abgelehnt – tippe auf die Karte oder nutze die Suche."
+            onStartStartupGps()
+        } else if (initialSetupCompleted == true && onShouldRequestStartupLocationPermission()) {
+            pendingPermissionReason = LocationPermissionReason.STARTUP
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
         }
     }
 
@@ -218,9 +247,11 @@ fun MapScreen(
         if (fineGranted || coarseGranted) {
             locationErrorHint = null
             fetchLastKnownLocation(context) { point ->
-                onUserLocationFound(point ?: GeoDistanceUtils.MUNICH_CENTER, point != null)
+                val fallback = uiState.userLocation ?: GeoDistanceUtils.MUNICH_CENTER
+                onUserLocationFound(point ?: fallback, point != null || uiState.userLocation != null)
             }
         } else {
+            pendingPermissionReason = LocationPermissionReason.GPS_BUTTON
             locationPermissionLauncher.launch(
                 arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -244,6 +275,7 @@ fun MapScreen(
             isMinimalScooterMode = true,
             isProminentLines = false,
             transitMode = transitMode,
+            performanceMode = uiState.displayPrefs.performanceMode,
             userLocation = uiState.userLocation,
             selectedTarget = uiState.selectedTarget,
             nearestStations = uiState.nearestStationsToTarget,
@@ -262,6 +294,9 @@ fun MapScreen(
             },
             onMapCameraIdle = onMapCameraIdle,
             onMapBoundsChanged = onMapBoundsChanged,
+            onUserMapInteraction = onUserMapInteraction,
+            initialCenter = uiState.lastCameraCenter,
+            initialZoom = uiState.lastCameraZoom,
             darkMapStyleOverride = uiState.displayPrefs.isNightMapOverride,
             tooltipTopPadding = when {
                 hideMapControls -> 16.dp

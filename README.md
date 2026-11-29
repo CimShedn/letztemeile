@@ -1,3 +1,7 @@
+
+[![GitHub Release](https://img.shields.io/github/v/release/CimShedn/letztemeile?style=for-the-badge&label=Version&color=blue)](https://github.com/CimShedn/letztemeile/releases/latest)
+[![GitHub Downloads](https://img.shields.io/github/downloads/CimShedn/letztemeile/total?style=for-the-badge&label=Downloads&color=brightgreen)](https://github.com/CimShedn/letztemeile/releases)
+
 # 🛴 Letzte Meile
 
 **Hybride Routenplanung für E-Scooter, Fahrrad & ÖPNV im gesamten DACH-Raum.**

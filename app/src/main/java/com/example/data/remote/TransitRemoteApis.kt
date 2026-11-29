@@ -64,6 +64,13 @@ object NetworkModule {
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .connectionSpecs(
+            listOf(
+                okhttp3.ConnectionSpec.MODERN_TLS,
+                okhttp3.ConnectionSpec.COMPATIBLE_TLS,
+                okhttp3.ConnectionSpec.CLEARTEXT
+            )
+        )
         .addInterceptor { chain ->
             val request = chain.request().newBuilder()
                 .header("User-Agent", "LetzteMeile-Android/0.4 (Scooter Transit)")

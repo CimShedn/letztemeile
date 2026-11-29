@@ -1,11 +1,13 @@
 package com.example.data.remote
 
 import android.content.Context
+import android.util.Log
 import com.example.domain.GeoDistanceUtils
 import com.example.model.GeoPoint
 import com.example.model.ScooterProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -17,7 +19,8 @@ data class ScooterLegRoute(
     val path: List<GeoPoint>,
     val distanceKm: Double,
     val durationMinutes: Int,
-    val isOfflineEstimate: Boolean
+    val isOfflineEstimate: Boolean,
+    val snappedOrigin: SnappedRoadPoint? = null
 )
 
 data class SnappedRoadPoint(
@@ -34,39 +37,70 @@ class ScooterBikeRoutingRepository(
     private val context: Context
 ) {
     companion object {
+        private const val TAG = "ScooterRouting"
         /** Max distance in meters to snap a tapped map pin onto a drivable road / bikeway. */
-        const val MAX_SNAP_RADIUS_METERS = 130.0
+        const val MAX_SNAP_RADIUS_METERS = 250.0
     }
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .build()
+    init {
+        TlsSecurityProviderManager.install(context)
+    }
 
-    // Tight-timeout client for interactive snap-to-road lookups so map taps never stall
-    private val nearestClient = OkHttpClient.Builder()
-        .connectTimeout(2200, TimeUnit.MILLISECONDS)
-        .readTimeout(2200, TimeUnit.MILLISECONDS)
-        .callTimeout(2600, TimeUnit.MILLISECONDS)
-        .build()
+    private val client by lazy {
+        TlsSecurityProviderManager.install(context)
+        OkHttpClient.Builder()
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .connectionSpecs(
+                listOf(
+                    ConnectionSpec.MODERN_TLS,
+                    ConnectionSpec.COMPATIBLE_TLS,
+                    ConnectionSpec.CLEARTEXT
+                )
+            )
+            .build()
+    }
 
-    // Keyless OSM street/bike routing servers (FOSSGIS bike primary + OSRM public bike + FOSSGIS foot mirror)
+    // Client for interactive snap-to-road lookups (with generous timeouts for older devices)
+    private val nearestClient by lazy {
+        TlsSecurityProviderManager.install(context)
+        OkHttpClient.Builder()
+            .connectTimeout(5000, TimeUnit.MILLISECONDS)
+            .readTimeout(6000, TimeUnit.MILLISECONDS)
+            .callTimeout(8000, TimeUnit.MILLISECONDS)
+            .connectionSpecs(
+                listOf(
+                    ConnectionSpec.MODERN_TLS,
+                    ConnectionSpec.COMPATIBLE_TLS,
+                    ConnectionSpec.CLEARTEXT
+                )
+            )
+            .build()
+    }
+
+    // Keyless OSM street/bike routing servers:
+    // 1. FOSSGIS bike routing (primary)
+    // 2. OSRM project demo car/driving routing (worldwide global coverage fallback, exact OSM road network)
+    // 3. FOSSGIS foot routing (paths & pedestrian ways)
+    // 4. FOSSGIS car routing (road network fallback)
     private val routeUrlTemplates = listOf(
         "https://routing.openstreetmap.de/routed-bike/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
-        "https://router.project-osrm.org/route/v1/bike/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
-        "https://routing.openstreetmap.de/routed-foot/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson"
+        "https://router.project-osrm.org/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
+        "https://routing.openstreetmap.de/routed-foot/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson",
+        "https://routing.openstreetmap.de/routed-car/route/v1/driving/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=geojson"
     )
 
-    // Matching OSRM nearest endpoints for snap-to-road (bike/scooter drivable network first)
+    // Matching OSRM nearest endpoints for snap-to-road
     private val nearestUrlTemplates = listOf(
         "https://routing.openstreetmap.de/routed-bike/nearest/v1/driving/%.6f,%.6f?number=1",
-        "https://router.project-osrm.org/nearest/v1/bike/%.6f,%.6f?number=1",
+        "https://router.project-osrm.org/nearest/v1/driving/%.6f,%.6f?number=1",
         "https://routing.openstreetmap.de/routed-foot/nearest/v1/driving/%.6f,%.6f?number=1"
     )
 
     private data class CachedGeometry(
         val path: List<GeoPoint>,
-        val distanceKm: Double
+        val distanceKm: Double,
+        val snappedOrigin: SnappedRoadPoint? = null
     )
 
     private val routeCache = ConcurrentHashMap<String, CachedGeometry>()
@@ -74,8 +108,8 @@ class ScooterBikeRoutingRepository(
 
     /**
      * Queries the nearest drivable bike/scooter road point via OSRM `/nearest`.
-     * Returns `null` silently if offline, on network/timeout errors, or if the closest road
-     * exceeds [maxRadiusMeters] (e.g. deep inside parks or fields).
+     * Returns `null` if offline, on network/timeout errors, or if the closest road
+     * exceeds [maxRadiusMeters] (e.g. deep inside lakes or remote wilderness).
      */
     suspend fun snapToNearestRoad(
         point: GeoPoint,
@@ -87,12 +121,13 @@ class ScooterBikeRoutingRepository(
         }
 
         if (!NetworkConnectivityHelper.isOnline(context)) {
+            Log.w(TAG, "snapToNearestRoad: device offline according to NetworkConnectivityHelper for point $point")
             return@withContext null
         }
 
         for (template in nearestUrlTemplates) {
+            val url = String.format(Locale.US, template, point.longitude, point.latitude)
             try {
-                val url = String.format(Locale.US, template, point.longitude, point.latitude)
                 val req = Request.Builder()
                     .url(url)
                     .header("User-Agent", "LetzteMeile-Android/0.4 (E-Scooter Snap-to-Road)")
@@ -100,22 +135,35 @@ class ScooterBikeRoutingRepository(
                     .build()
 
                 nearestClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body?.string() ?: return@use
-                    val parsed = parseOsrmNearestResponse(body, point) ?: return@use
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "snapToNearestRoad HTTP ${resp.code} (${resp.message}) for $url")
+                        return@use
+                    }
+                    val body = resp.body?.string()
+                    if (body == null) {
+                        Log.w(TAG, "snapToNearestRoad null body for $url")
+                        return@use
+                    }
+                    val parsed = parseOsrmNearestResponse(body, point)
+                    if (parsed == null) {
+                        Log.w(TAG, "snapToNearestRoad parse failed for $url: ${body.take(150)}")
+                        return@use
+                    }
 
                     if (nearestCache.size > 300) {
                         nearestCache.clear()
                     }
                     nearestCache[cacheKey] = parsed
 
+                    Log.i(TAG, "snapToNearestRoad SUCCESS: snapped to '${parsed.roadName}' at ${parsed.point} (dist=${parsed.distanceMeters.toInt()}m)")
                     return@withContext if (parsed.distanceMeters <= maxRadiusMeters) parsed else null
                 }
-            } catch (_: Exception) {
-                // Try fallback OSRM mirror or silently keep original point
+            } catch (e: Exception) {
+                Log.w(TAG, "snapToNearestRoad exception for $url: ${e.message}")
             }
         }
 
+        Log.w(TAG, "snapToNearestRoad: all nearest endpoints failed for $point")
         null
     }
 
@@ -163,7 +211,8 @@ class ScooterBikeRoutingRepository(
                 path = listOf(from, to),
                 distanceKm = airKm,
                 durationMinutes = 1,
-                isOfflineEstimate = false
+                isOfflineEstimate = false,
+                snappedOrigin = SnappedRoadPoint(from, 0.0, null)
             )
         }
 
@@ -182,26 +231,28 @@ class ScooterBikeRoutingRepository(
                 path = cached.path,
                 distanceKm = cached.distanceKm,
                 durationMinutes = GeoDistanceUtils.estimateScooterMinutes(cached.distanceKm, profile),
-                isOfflineEstimate = false
+                isOfflineEstimate = false,
+                snappedOrigin = cached.snappedOrigin
             )
         }
 
         // 2. If offline, fall back immediately without waiting for network timeout
         if (!NetworkConnectivityHelper.isOnline(context)) {
+            Log.w(TAG, "routeScooterLeg offline: NetworkConnectivityHelper reports offline for $from -> $to")
             return@withContext buildOfflineFallback(from, to, airKm, profile)
         }
 
         // 3. Query real OSM Bicycle street/bike-path routing API
         for (template in routeUrlTemplates) {
+            val url = String.format(
+                Locale.US,
+                template,
+                from.longitude,
+                from.latitude,
+                to.longitude,
+                to.latitude
+            )
             try {
-                val url = String.format(
-                    Locale.US,
-                    template,
-                    from.longitude,
-                    from.latitude,
-                    to.longitude,
-                    to.latitude
-                )
                 val req = Request.Builder()
                     .url(url)
                     .header("User-Agent", "LetzteMeile-Android/0.4 (E-Scooter Bike Routing)")
@@ -209,28 +260,45 @@ class ScooterBikeRoutingRepository(
                     .build()
 
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val body = resp.body?.string() ?: return@use
-                    val parsed = parseOsrmResponse(body) ?: return@use
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "routeScooterLeg HTTP ${resp.code} (${resp.message}) for $url")
+                        return@use
+                    }
+                    val body = resp.body?.string()
+                    if (body == null) {
+                        Log.w(TAG, "routeScooterLeg empty body for $url")
+                        return@use
+                    }
+                    val parsed = parseOsrmResponse(body)
+                    if (parsed == null) {
+                        Log.w(TAG, "routeScooterLeg parse failed for $url: ${body.take(200)}")
+                        return@use
+                    }
 
                     if (routeCache.size > 300) {
                         routeCache.clear()
                     }
                     routeCache[cacheKey] = parsed
 
+                    Log.i(
+                        TAG,
+                        "routeScooterLeg SUCCESS: ${String.format(Locale.US, "%.2f", parsed.distanceKm)}km, ${parsed.path.size} pts, snappedOrigin: ${parsed.snappedOrigin?.roadName ?: "point"} (${parsed.snappedOrigin?.distanceMeters?.toInt()}m)"
+                    )
                     return@withContext ScooterLegRoute(
                         path = parsed.path,
                         distanceKm = parsed.distanceKm,
                         durationMinutes = GeoDistanceUtils.estimateScooterMinutes(parsed.distanceKm, profile),
-                        isOfflineEstimate = false
+                        isOfflineEstimate = false,
+                        snappedOrigin = parsed.snappedOrigin
                     )
                 }
-            } catch (_: Exception) {
-                // Try fallback OSRM endpoint or drop cleanly to offline fallback
+            } catch (e: Exception) {
+                Log.w(TAG, "routeScooterLeg exception for $url: ${e.message}")
             }
         }
 
         // 4. Automatic offline fallback (never fails!)
+        Log.w(TAG, "routeScooterLeg: ALL endpoints failed for $from -> $to, falling back to offline estimate")
         buildOfflineFallback(from, to, airKm, profile)
     }
 
@@ -246,7 +314,8 @@ class ScooterBikeRoutingRepository(
             path = emptyList(),
             distanceKm = estimatedKm,
             durationMinutes = GeoDistanceUtils.estimateScooterMinutes(estimatedKm, profile),
-            isOfflineEstimate = true
+            isOfflineEstimate = true,
+            snappedOrigin = null
         )
     }
 
@@ -276,9 +345,29 @@ class ScooterBikeRoutingRepository(
             }
             if (points.size < 2) return null
 
+            var snappedOrigin: SnappedRoadPoint? = null
+            val waypoints = root.optJSONArray("waypoints")
+            if (waypoints != null && waypoints.length() > 0) {
+                val wp0 = waypoints.optJSONObject(0)
+                val loc = wp0?.optJSONArray("location")
+                if (loc != null && loc.length() >= 2) {
+                    val wLon = loc.optDouble(0, Double.NaN)
+                    val wLat = loc.optDouble(1, Double.NaN)
+                    if (!wLon.isNaN() && !wLat.isNaN()) {
+                        val wDist = wp0.optDouble("distance", 0.0)
+                        val wName = wp0.optString("name", "").trim().takeIf { it.isNotBlank() }
+                        snappedOrigin = SnappedRoadPoint(GeoPoint(wLat, wLon), wDist, wName)
+                    }
+                }
+            }
+            if (snappedOrigin == null && points.isNotEmpty()) {
+                snappedOrigin = SnappedRoadPoint(points.first(), 0.0, null)
+            }
+
             CachedGeometry(
                 path = points,
-                distanceKm = distanceMeters / 1000.0
+                distanceKm = distanceMeters / 1000.0,
+                snappedOrigin = snappedOrigin
             )
         } catch (_: Exception) {
             null

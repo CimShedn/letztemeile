@@ -24,7 +24,8 @@ data class MapDisplayPreferences(
     val isMinimalScooterMode: Boolean = true,
     val isProminentLines: Boolean = false,
     val isNightMapOverride: Boolean? = null,
-    val transitMode: MapTransitMode = MapTransitMode.SBAHN_ONLY
+    val transitMode: MapTransitMode = MapTransitMode.SBAHN_ONLY,
+    val performanceMode: Boolean = false
 )
 
 class ScooterPreferencesRepository(private val context: Context) {
@@ -48,6 +49,8 @@ class ScooterPreferencesRepository(private val context: Context) {
         val AUTO_REGION_DETECTION = booleanPreferencesKey("settings_auto_region_detection")
         val INITIAL_SETUP_COMPLETED = booleanPreferencesKey("settings_initial_setup_completed")
         val LAST_PROMPTED_REGION_ID = stringPreferencesKey("settings_last_prompted_region_id")
+        val PERFORMANCE_MODE_ENABLED = booleanPreferencesKey("performance_mode_enabled")
+        val PERFORMANCE_MODE_PROMPT_SHOWN = booleanPreferencesKey("performance_mode_prompt_shown")
     }
 
     val scooterProfileFlow: Flow<ScooterProfile> = context.letzteMeileDataStore.data.map { prefs ->
@@ -77,21 +80,39 @@ class ScooterPreferencesRepository(private val context: Context) {
                 "DAY" -> false
                 else -> null
             }
+            val sharedPrefs = try {
+                context.getSharedPreferences("letztemeile_preferences", Context.MODE_PRIVATE)
+            } catch (_: Exception) { null }
+            val perfMode = prefs[Keys.PERFORMANCE_MODE_ENABLED]
+                ?: sharedPrefs?.getBoolean("performance_mode_enabled", false)
+                ?: false
             MapDisplayPreferences(
                 isMinimalScooterMode = true,
                 isProminentLines = false,
                 isNightMapOverride = nightOverride,
-                transitMode = mode
+                transitMode = mode,
+                performanceMode = perfMode
             )
         }
 
     val appSettingsFlow: Flow<AppSettings> = context.letzteMeileDataStore.data.map { prefs ->
+        val sharedPrefs = try {
+            context.getSharedPreferences("letztemeile_preferences", Context.MODE_PRIVATE)
+        } catch (_: Exception) { null }
+        val perfMode = prefs[Keys.PERFORMANCE_MODE_ENABLED]
+            ?: sharedPrefs?.getBoolean("performance_mode_enabled", false)
+            ?: false
+        val promptShown = prefs[Keys.PERFORMANCE_MODE_PROMPT_SHOWN]
+            ?: sharedPrefs?.getBoolean("performance_mode_prompt_shown", false)
+            ?: false
         AppSettings(
             preferredMapsApp = PreferredMapsApp.fromId(prefs[Keys.PREFERRED_MAPS_APP]),
             preferredTransitApp = prefs[Keys.PREFERRED_TRANSIT_APP]?.let {
                 PreferredTransitApp.fromId(it)
             } ?: PreferredTransitApp.MVV_APP,
-            autoRegionDetection = prefs[Keys.AUTO_REGION_DETECTION] ?: true
+            autoRegionDetection = prefs[Keys.AUTO_REGION_DETECTION] ?: true,
+            performanceMode = perfMode,
+            performanceModePromptShown = promptShown
         )
     }
 
@@ -179,5 +200,25 @@ class ScooterPreferencesRepository(private val context: Context) {
         context.letzteMeileDataStore.edit { prefs ->
             prefs[Keys.LAST_PROMPTED_REGION_ID] = regionId
         }
+    }
+
+    suspend fun setPerformanceMode(enabled: Boolean, markPromptShown: Boolean = true) {
+        context.letzteMeileDataStore.edit { prefs ->
+            prefs[Keys.PERFORMANCE_MODE_ENABLED] = enabled
+            if (markPromptShown) {
+                prefs[Keys.PERFORMANCE_MODE_PROMPT_SHOWN] = true
+            }
+        }
+        try {
+            context.getSharedPreferences("letztemeile_preferences", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("performance_mode_enabled", enabled)
+                .apply {
+                    if (markPromptShown) {
+                        putBoolean("performance_mode_prompt_shown", true)
+                    }
+                }
+                .apply()
+        } catch (_: Exception) {}
     }
 }

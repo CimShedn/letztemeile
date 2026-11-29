@@ -2,6 +2,7 @@ package com.example
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
@@ -62,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -73,8 +75,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.remote.TlsSecurityProviderManager
+import com.example.domain.DeviceHardwareHelper
+import com.example.ui.components.AppExitConfirmDialog
 import com.example.ui.components.BatteryQuickAdjustSheet
 import com.example.ui.components.InitialRegionSetupDialog
+import com.example.ui.components.PerformanceModePromptDialog
 import com.example.ui.drawer.AboutLetzteMeileSheet
 import com.example.ui.drawer.SettingsModalSheet
 import com.example.ui.map.MapScreen
@@ -125,9 +131,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Initialize modern TLS engine (Conscrypt + ProviderInstaller) for older Android versions (API 28/Galaxy S8)
+        TlsSecurityProviderManager.install(applicationContext)
         setContent {
             LetzteMeileTheme {
-                LetzteMeileApp()
+                LetzteMeileApp(
+                    onFinishApp = { finishAffinity() },
+                    onMoveToBackground = { moveTaskToBack(true) }
+                )
             }
         }
     }
@@ -135,8 +146,24 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun LetzteMeileApp(
-    viewModel: LetzteMeileViewModel = viewModel()
+    viewModel: LetzteMeileViewModel = viewModel(),
+    onFinishApp: (() -> Unit)? = null,
+    onMoveToBackground: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
+    val handleFinishApp: () -> Unit = remember(context, onFinishApp) {
+        onFinishApp ?: {
+            (context as? ComponentActivity)?.finishAffinity()
+            Unit
+        }
+    }
+    val handleMoveToBackground: () -> Unit = remember(context, onMoveToBackground) {
+        onMoveToBackground ?: {
+            (context as? ComponentActivity)?.moveTaskToBack(true)
+            Unit
+        }
+    }
+
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_MAP
@@ -157,6 +184,10 @@ fun LetzteMeileApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
+    val shouldShowPerformancePrompt = !appSettings.performanceModePromptShown &&
+        DeviceHardwareHelper.isOlderOrLowSpecDevice(context)
+
+    var showExitDialog by remember { mutableStateOf(false) }
     var showBatteryQuickSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showAboutSheet by remember { mutableStateOf(false) }
@@ -201,6 +232,60 @@ fun LetzteMeileApp(
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    // --- BackHandler Navigation & Exit Logic ---
+    // 1. If Exit Dialog is already visible, 2x Back directly finishes the app
+    BackHandler(enabled = showExitDialog) {
+        handleFinishApp()
+    }
+
+    // 2. If the navigation drawer is open, back closes the drawer first
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
+
+    // 3. If the battery quick sheet is open, back closes it
+    BackHandler(enabled = showBatteryQuickSheet) {
+        showBatteryQuickSheet = false
+    }
+
+    // 4. If on another tab (Route Planner or Scooter), back returns to Map tab first
+    BackHandler(
+        enabled = currentRoute != ROUTE_MAP &&
+            !drawerState.isOpen &&
+            !showSettingsSheet &&
+            !showAboutSheet &&
+            !showBatteryQuickSheet &&
+            !showExitDialog
+    ) {
+        navigateToTab(ROUTE_MAP)
+    }
+
+    // 5. If search suggestions on the map are showing, back closes the search
+    BackHandler(
+        enabled = currentRoute == ROUTE_MAP &&
+            mapState.searchSuggestions.isNotEmpty() &&
+            !drawerState.isOpen &&
+            !showSettingsSheet &&
+            !showAboutSheet &&
+            !showBatteryQuickSheet &&
+            !showExitDialog
+    ) {
+        viewModel.clearMapSearch()
+    }
+
+    // 6. Base handler on the main screen (1x Back): pops up compact exit confirmation dialog
+    BackHandler(
+        enabled = currentRoute == ROUTE_MAP &&
+            !drawerState.isOpen &&
+            !showSettingsSheet &&
+            !showAboutSheet &&
+            !showBatteryQuickSheet &&
+            !showExitDialog &&
+            mapState.searchSuggestions.isEmpty()
+    ) {
+        showExitDialog = true
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -401,6 +486,7 @@ fun LetzteMeileApp(
                             scooterProfile = scooterProfile,
                             preferredMapsApp = appSettings.preferredMapsApp,
                             favorites = favorites,
+                            initialSetupCompleted = initialSetupCompleted,
                             onOpenDrawer = { scope.launch { drawerState.open() } },
                             onSearchQueryChanged = viewModel::onMapSearchQueryChanged,
                             onClearSearch = viewModel::clearMapSearch,
@@ -415,6 +501,7 @@ fun LetzteMeileApp(
                             onMapPointPicked = viewModel::onMapPointPicked,
                             onMapCameraIdle = viewModel::onMapCameraIdle,
                             onMapBoundsChanged = viewModel::onMapBoundsChanged,
+                            onUserMapInteraction = viewModel::onUserPannedMap,
                             onCameraMoveHandled = viewModel::onCameraMoveHandled,
                             onToggleDayNightMap = viewModel::toggleDayNightMapLayout,
                             onCycleTransitMode = viewModel::cycleTransitMode,
@@ -427,14 +514,9 @@ fun LetzteMeileApp(
                                     selectAsMapTarget = true
                                 )
                             },
-                            onSilentGpsLocationFound = { point ->
-                                viewModel.updateUserLocation(
-                                    point = point,
-                                    moveCamera = false,
-                                    isRealGps = true,
-                                    selectAsMapTarget = false
-                                )
-                            },
+                            onStartStartupGps = viewModel::startStartupGpsCentering,
+                            onShouldRequestStartupLocationPermission = viewModel::consumeShouldRequestStartupLocationPermission,
+                            onStartupLocationPermissionDenied = viewModel::onStartupLocationPermissionDenied,
                             onOpenBatterySheet = { showBatteryQuickSheet = true },
                             onToggleFavorite = viewModel::toggleFavorite,
                             onSelectStationOption = viewModel::selectNearestStationOption,
@@ -636,6 +718,7 @@ fun LetzteMeileApp(
             onSelectMapsApp = viewModel::setPreferredMapsApp,
             onSelectTransitApp = viewModel::setPreferredTransitApp,
             onToggleAutoRegion = viewModel::setAutoRegionDetection,
+            onTogglePerformanceMode = viewModel::setPerformanceMode,
             onDownloadSingleRegion = viewModel::downloadSingleRegionalPackage,
             onDeleteSingleRegion = viewModel::deleteSingleRegionalPackage,
             onDownloadAllRegions = viewModel::downloadAllRegionalPackages,
@@ -666,10 +749,26 @@ fun LetzteMeileApp(
         )
     }
 
-    if (initialSetupCompleted == false) {
+    if (shouldShowPerformancePrompt) {
+        PerformanceModePromptDialog(
+            onConfirm = { viewModel.setPerformanceMode(enabled = true, markPromptShown = true) },
+            onDecline = { viewModel.setPerformanceMode(enabled = false, markPromptShown = true) }
+        )
+    } else if (initialSetupCompleted == false) {
         InitialRegionSetupDialog(
             initialSelection = appSettings.preferredTransitApp,
             onConfirmSelection = viewModel::completeInitialRegionSetup
+        )
+    }
+
+    if (showExitDialog) {
+        AppExitConfirmDialog(
+            onDismiss = { showExitDialog = false },
+            onFinishApp = handleFinishApp,
+            onMoveToBackground = {
+                showExitDialog = false
+                handleMoveToBackground()
+            }
         )
     }
     }

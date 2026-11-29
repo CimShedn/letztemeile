@@ -135,4 +135,17 @@
     <string name="battery_safe">Hin- &amp; Rückweg sicher</string>
     <string name="battery_tight">Knappe Reserve</string>
     <string name="battery_critical">Akku reicht nicht für Rückweg</string>
+
+    <!-- App Exit Dialog -->
+    <string name="exit_dialog_message">2× Zurück drücken, um die App zu beenden</string>
+    <string name="exit_dialog_btn_finish">Nav beenden</string>
+    <string name="exit_dialog_btn_background">Nav in den Hintergrund</string>
+
+    <!-- Performance Mode Dialog & Settings -->
+    <string name="performance_mode_dialog_title">Performance-Modus</string>
+    <string name="performance_mode_dialog_message">Du verwendest ein älteres Android-Gerät. Möchtest du in den Performance-Modus wechseln? Du kannst die Auswahl jederzeit in den Einstellungen ändern.</string>
+    <string name="performance_mode_dialog_btn_yes">Ja</string>
+    <string name="performance_mode_dialog_btn_no">Nein</string>
+    <string name="settings_performance_mode_title">Performance-Modus (für ältere Geräte)</string>
+    <string name="settings_performance_mode_desc">Reduziert die Linienanzahl und glättet Geometrien, um Ruckler auf schwächerer Hardware zu vermeiden</string>
 </resources>

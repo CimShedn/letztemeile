@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.ButtonDefaults
@@ -129,6 +130,7 @@ fun SettingsModalSheet(
     onSelectMapsApp: (PreferredMapsApp) -> Unit,
     onSelectTransitApp: (PreferredTransitApp) -> Unit,
     onToggleAutoRegion: (Boolean) -> Unit,
+    onTogglePerformanceMode: (Boolean) -> Unit = {},
     onDownloadSingleRegion: (String, Boolean) -> Unit,
     onDeleteSingleRegion: (String) -> Unit,
     onDownloadAllRegions: () -> Unit,
@@ -297,6 +299,53 @@ fun SettingsModalSheet(
                                 )
                             }
                         }
+                    }
+                }
+
+                // 1b. Performance-Modus (für ältere oder leistungsschwächere Geräte)
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Speed,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.settings_performance_mode_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = stringResource(R.string.settings_performance_mode_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.performanceMode,
+                            onCheckedChange = onTogglePerformanceMode,
+                            modifier = Modifier.testTag("settings_performance_mode_switch")
+                        )
                     }
                 }
 

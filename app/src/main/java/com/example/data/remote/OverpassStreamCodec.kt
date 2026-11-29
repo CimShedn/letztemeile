@@ -21,6 +21,9 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.round
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal const val EMPTY_FEATURE_COLLECTION = """{"type":"FeatureCollection","features":[]}"""
 private const val MAX_HTTP_STREAM_BYTES = 18L * 1024L * 1024L // 18 MB hard stream guard
@@ -423,15 +426,17 @@ internal object OverpassStreamCodec {
     /**
      * Streams either compact Room-cached routes (`lm_v2_routes`) OR legacy Overpass (`elements`)
      * payloads using [JsonReader] (never [org.json.JSONObject]).
+     * Guaranteed to execute off-main-thread on [Dispatchers.Default].
      */
-    fun parseCachedRoutesToOverlay(
+    suspend fun parseCachedRoutesToOverlay(
         payloadJson: String,
         focusCenter: GeoPoint? = null,
-        extraBusStops: List<TransitStation> = emptyList()
-    ): DynamicTransitOverlay? {
-        val routes = parseCachedRoutesList(payloadJson, maxRoutes = 1200)
-        if (routes.isEmpty() && extraBusStops.isEmpty()) return null
-        return buildDynamicOverlay(routes, focusCenter, extraBusStops)
+        extraBusStops: List<TransitStation> = emptyList(),
+        performanceMode: Boolean = false
+    ): DynamicTransitOverlay? = withContext(Dispatchers.Default) {
+        val routes = parseCachedRoutesList(payloadJson, maxRoutes = if (performanceMode) 600 else 1200)
+        if (routes.isEmpty() && extraBusStops.isEmpty()) return@withContext null
+        buildDynamicOverlay(routes, focusCenter, extraBusStops, performanceMode)
     }
 
     /**
@@ -582,44 +587,75 @@ internal object OverpassStreamCodec {
     /**
      * Builds the MapLibre [DynamicTransitOverlay] GeoJSON layers directly using [JsonWriter]
      * (zero JSONObject / JSONArray heap trees).
+     * Guaranteed to execute off-main-thread on [Dispatchers.Default] with cooperative cancellation.
      */
-    fun buildDynamicOverlay(
+    suspend fun buildDynamicOverlay(
         allRoutes: List<ParsedTransitRoute>,
         focusCenter: GeoPoint? = null,
-        extraBusStops: List<TransitStation> = emptyList()
-    ): DynamicTransitOverlay {
-        // Strictly split bucket 0 into:
-        //  - Pure S-Bahn (^S\d+[A-Za-z]?$, e.g. S1, S2, S20)
-        //  - U-Bahn / Tram (all remaining bucket 0 routes, e.g. U1-U8, Tram 16/19/23)
-        // No route truncation so branched lines (e.g. S1 Freising + Flughafen) render completely.
-        val bucketZeroRoutes = allRoutes.filter { it.bucket == TransitBucket.SBAHN }
-        val pureSBahnRoutes = bucketZeroRoutes.filter { isStrictSBahnRef(it.ref) }
-        val ubahnTramRoutes = bucketZeroRoutes.filterNot { isStrictSBahnRef(it.ref) }
-        val busRoutesRaw = allRoutes.filter { it.bucket == TransitBucket.BUS }
-        val busRoutes = if (focusCenter != null && busRoutesRaw.size > 90) {
-            busRoutesRaw
-                .sortedBy { route -> approxRouteDistanceSq(route, focusCenter) }
-                .take(90)
-        } else {
-            busRoutesRaw.take(90)
+        extraBusStops: List<TransitStation> = emptyList(),
+        performanceMode: Boolean = false
+    ): DynamicTransitOverlay = withContext(Dispatchers.Default) {
+        fun filterNear(
+            candidates: List<ParsedTransitRoute>,
+            maxRadiusKm: Double,
+            maxCount: Int
+        ): List<ParsedTransitRoute> {
+            if (focusCenter == null) return candidates.take(maxCount)
+            val maxDeg = maxRadiusKm / 111.0
+            val maxDegSq = maxDeg * maxDeg
+            return candidates
+                .asSequence()
+                .map { route -> route to approxRouteDistanceSq(route, focusCenter) }
+                .filter { it.second <= maxDegSq }
+                .sortedBy { it.second }
+                .take(maxCount)
+                .map { it.first }
+                .toList()
         }
-        val regioRoutes = allRoutes.filter { it.bucket == TransitBucket.REGIO_LONG }
 
-        val focusedExtraBusStops = if (focusCenter != null && extraBusStops.size > 220) {
+        val bucketZeroRoutes = allRoutes.filter { it.bucket == TransitBucket.SBAHN }
+        val pureSBahnRoutes = filterNear(
+            candidates = bucketZeroRoutes.filter { isStrictSBahnRef(it.ref) },
+            maxRadiusKm = if (performanceMode) 30.0 else 40.0,
+            maxCount = if (performanceMode) 20 else 40
+        )
+        val ubahnTramRoutes = filterNear(
+            candidates = bucketZeroRoutes.filterNot { isStrictSBahnRef(it.ref) },
+            maxRadiusKm = if (performanceMode) 16.0 else 20.0,
+            maxCount = if (performanceMode) 25 else 50
+        )
+        val busRoutes = filterNear(
+            candidates = allRoutes.filter { it.bucket == TransitBucket.BUS },
+            maxRadiusKm = if (performanceMode) 8.0 else 12.0,
+            maxCount = if (performanceMode) 25 else 55
+        )
+        val regioRoutes = filterNear(
+            candidates = allRoutes.filter { it.bucket == TransitBucket.REGIO_LONG },
+            maxRadiusKm = if (performanceMode) 50.0 else 65.0,
+            maxCount = if (performanceMode) 20 else 40
+        )
+
+        val maxExtraStops = if (performanceMode) 100 else 220
+        val focusedExtraBusStops = if (focusCenter != null && extraBusStops.size > maxExtraStops) {
             extraBusStops
                 .filter { it.type == StationType.BUS }
                 .sortedBy { GeoDistanceUtils.haversineKm(it.location, focusCenter) }
-                .take(220)
+                .take(maxExtraStops)
         } else {
-            extraBusStops.filter { it.type == StationType.BUS }.take(220)
+            extraBusStops.filter { it.type == StationType.BUS }.take(maxExtraStops)
         }
 
-        val sBahnPack = buildBucketGeoJson(pureSBahnRoutes, StationType.SBAHN)
-        val ubahnTramPack = buildBucketGeoJson(ubahnTramRoutes, StationType.UBAHN)
-        val busPack = buildBucketGeoJson(busRoutes, StationType.BUS, extraStops = focusedExtraBusStops)
-        val regioPack = buildBucketGeoJson(regioRoutes, StationType.REGIO)
+        coroutineContext.ensureActive()
+        val sBahnPack = buildBucketGeoJson(pureSBahnRoutes, StationType.SBAHN, performanceMode = performanceMode)
+        coroutineContext.ensureActive()
+        val ubahnTramPack = buildBucketGeoJson(ubahnTramRoutes, StationType.UBAHN, performanceMode = performanceMode)
+        coroutineContext.ensureActive()
+        val busPack = buildBucketGeoJson(busRoutes, StationType.BUS, extraStops = focusedExtraBusStops, performanceMode = performanceMode)
+        coroutineContext.ensureActive()
+        val regioPack = buildBucketGeoJson(regioRoutes, StationType.REGIO, performanceMode = performanceMode)
+        coroutineContext.ensureActive()
 
-        return DynamicTransitOverlay(
+        DynamicTransitOverlay(
             sBahnLinesGeoJson = sBahnPack.linesJson,
             sBahnLineLabelsGeoJson = sBahnPack.labelsJson,
             sBahnStationsGeoJson = sBahnPack.stationsJson,
@@ -1537,10 +1573,69 @@ internal object OverpassStreamCodec {
         val stations: List<TransitStation>
     )
 
+    /**
+     * Writes line coordinates while downsampling redundant intermediate points on long ways
+     * to reduce JSON footprint and MapLibre GPU triangulation overhead:
+     * - In performanceMode:
+     *   - < 8 points: keep all points
+     *   - >= 8 points: take point 0, every 3rd point, and always the last point
+     * - In standard mode:
+     *   - <= 12 points: keep all points
+     *   - 13..30 points: take point 0, every 2nd point, and always the last point
+     *   - > 30 points: take point 0, every 3rd point, and always the last point
+     */
+    private fun writeDownsampledLineCoordinates(
+        writer: JsonWriter,
+        pts: DoubleArray,
+        performanceMode: Boolean = false
+    ) {
+        writer.beginArray()
+        val pointCount = pts.size / 2
+        if (performanceMode) {
+            if (pointCount < 8) {
+                var k = 0
+                while (k + 1 < pts.size) {
+                    writer.beginArray().value(round5(pts[k])).value(round5(pts[k + 1])).endArray()
+                    k += 2
+                }
+            } else {
+                var i = 0
+                while (i < pointCount - 1) {
+                    val k = i * 2
+                    writer.beginArray().value(round5(pts[k])).value(round5(pts[k + 1])).endArray()
+                    i += 3
+                }
+                val lastK = (pointCount - 1) * 2
+                writer.beginArray().value(round5(pts[lastK])).value(round5(pts[lastK + 1])).endArray()
+            }
+        } else {
+            if (pointCount <= 12) {
+                var k = 0
+                while (k + 1 < pts.size) {
+                    writer.beginArray().value(round5(pts[k])).value(round5(pts[k + 1])).endArray()
+                    k += 2
+                }
+            } else {
+                val step = if (pointCount <= 30) 2 else 3
+                var i = 0
+                while (i < pointCount - 1) {
+                    val k = i * 2
+                    writer.beginArray().value(round5(pts[k])).value(round5(pts[k + 1])).endArray()
+                    i += step
+                }
+                // Always emit the final point to preserve endpoint connectivity
+                val lastK = (pointCount - 1) * 2
+                writer.beginArray().value(round5(pts[lastK])).value(round5(pts[lastK + 1])).endArray()
+            }
+        }
+        writer.endArray()
+    }
+
     private fun buildBucketGeoJson(
         routes: List<ParsedTransitRoute>,
         stationType: StationType,
-        extraStops: List<TransitStation> = emptyList()
+        extraStops: List<TransitStation> = emptyList(),
+        performanceMode: Boolean = false
     ): BucketGeoJsonPack {
         if (routes.isEmpty() && extraStops.isEmpty()) {
             return BucketGeoJsonPack(
@@ -1639,13 +1734,9 @@ internal object OverpassStreamCodec {
                         lw.endObject()
                         lw.name("geometry").beginObject()
                         lw.name("type").value("LineString")
-                        lw.name("coordinates").beginArray()
-                        var k = 0
-                        while (k + 1 < pts.size) {
-                            lw.beginArray().value(round5(pts[k])).value(round5(pts[k + 1])).endArray()
-                            k += 2
-                        }
-                        lw.endArray().endObject().endObject()
+                        lw.name("coordinates")
+                        writeDownsampledLineCoordinates(lw, pts, performanceMode)
+                        lw.endObject().endObject()
 
                         val emitLabel = if (isSharedWayId) seenLabelWayIds.add(way.wayId) else true
                         if (emitLabel) {
@@ -1670,13 +1761,9 @@ internal object OverpassStreamCodec {
                             lblW.endObject()
                             lblW.name("geometry").beginObject()
                             lblW.name("type").value("LineString")
-                            lblW.name("coordinates").beginArray()
-                            var m = 0
-                            while (m + 1 < pts.size) {
-                                lblW.beginArray().value(round5(pts[m])).value(round5(pts[m + 1])).endArray()
-                                m += 2
-                            }
-                            lblW.endArray().endObject().endObject()
+                            lblW.name("coordinates")
+                            writeDownsampledLineCoordinates(lblW, pts, performanceMode)
+                            lblW.endObject().endObject()
                         }
                     }
                 }
@@ -2007,20 +2094,39 @@ internal object OverpassStreamCodec {
     }
 
     private fun approxRouteDistanceSq(route: ParsedTransitRoute, center: GeoPoint): Double {
+        val ways = route.ways
+        if (ways.isEmpty()) return Double.MAX_VALUE
         var best = Double.MAX_VALUE
-        for (way in route.ways) {
-            val pts = way.lonLatFlat
+        val centerLat = center.latitude
+        val centerLon = center.longitude
+        val step = (ways.size / 6).coerceAtLeast(1)
+        var i = 0
+        while (i < ways.size) {
+            val pts = ways[i].lonLatFlat
             val count = pts.size / 2
-            if (count == 0) continue
-            val sampleIndices = intArrayOf(0, count / 2, count - 1)
-            for (idx in sampleIndices) {
-                val lon = pts[idx * 2]
-                val lat = pts[idx * 2 + 1]
-                val dLat = lat - center.latitude
-                val dLon = (lon - center.longitude) * 0.67
-                val d2 = dLat * dLat + dLon * dLon
+            if (count > 0) {
+                var dLat = pts[1] - centerLat
+                var dLon = (pts[0] - centerLon) * 0.67
+                var d2 = dLat * dLat + dLon * dLon
                 if (d2 < best) best = d2
+
+                if (count > 2) {
+                    val mid = (count / 2) * 2
+                    dLat = pts[mid + 1] - centerLat
+                    dLon = (pts[mid] - centerLon) * 0.67
+                    d2 = dLat * dLat + dLon * dLon
+                    if (d2 < best) best = d2
+                }
+
+                if (count > 1) {
+                    val last = (count - 1) * 2
+                    dLat = pts[last + 1] - centerLat
+                    dLon = (pts[last] - centerLon) * 0.67
+                    d2 = dLat * dLat + dLon * dLon
+                    if (d2 < best) best = d2
+                }
             }
+            i += step
         }
         return best
     }

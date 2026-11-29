@@ -99,7 +99,6 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
@@ -169,7 +168,9 @@ private const val PREFIX_DYN_SBAHN = "lm-dyn-sbahn"
 private const val PREFIX_BASE_SBAHN = "lm-base-sbahn"
 
 private const val LAYER_DISTRICTS = "lm-districts-layer"
+private const val LAYER_TARGET_CONNECTORS_ALT_BASE = "lm-target-connectors-alt-base-layer"
 private const val LAYER_TARGET_CONNECTORS_ALT = "lm-target-connectors-alt-layer"
+private const val LAYER_TARGET_CONNECTORS_BASE = "lm-target-connectors-base-layer"
 private const val LAYER_TARGET_CONNECTORS = "lm-target-connectors-layer"
 private const val LAYER_TARGET_DIST_LABELS = "lm-target-dist-labels-layer"
 private const val LAYER_TARGET_STATION_BADGE_CIRCLE = "lm-target-station-badge-circle"
@@ -181,6 +182,7 @@ private const val LAYER_USER_LOC_CORE = "lm-user-loc-core"
 private const val LAYER_ROUTE_TRANSIT_CASING = "lm-route-transit-casing"
 private const val LAYER_ROUTE_TRANSIT_LINE = "lm-route-transit-line"
 private const val LAYER_ROUTE_TRANSIT_ARROWS = "lm-route-transit-arrows"
+private const val LAYER_ROUTE_SCOOTER_LINE_BASE = "lm-route-scooter-line-base"
 private const val LAYER_ROUTE_SCOOTER_LINE = "lm-route-scooter-line"
 private const val LAYER_ROUTE_SCOOTER_LABEL = "lm-route-scooter-label"
 private const val LAYER_ROUTE_PINS_CIRCLE = "lm-route-pins-circle"
@@ -291,6 +293,7 @@ fun MunichScooterMapView(
     onStationBadgeTap: ((Int) -> Unit)? = null,
     onMapTap: ((GeoPoint) -> Unit)? = null,
     onMapBoundsChanged: ((MapBounds) -> Unit)? = null,
+    onUserMapInteraction: (() -> Unit)? = null,
     plannedRoute: GeographicScooterRoute? = null,
     initialCenter: GeoPoint = GeoDistanceUtils.MUNICH_CENTER,
     initialZoom: Double = 11.6,
@@ -304,7 +307,8 @@ fun MunichScooterMapView(
     attributionAlignment: Alignment = Alignment.BottomEnd,
     attributionPadding: PaddingValues = PaddingValues(end = 8.dp, bottom = 6.dp),
     attributionUseStatusBarsPadding: Boolean = false,
-    onOpenLegalInfo: (() -> Unit)? = null
+    onOpenLegalInfo: (() -> Unit)? = null,
+    performanceMode: Boolean = false
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -312,11 +316,16 @@ fun MunichScooterMapView(
     val effectiveBucketVisibility = bucketVisibilityOverride
         ?: TransitBucketVisibility.fromMapTransitMode(transitMode)
 
+    val latestPerformanceMode by rememberUpdatedState(performanceMode)
+
     val latestLongPress by rememberUpdatedState(onMapLongPress)
     val latestStationBadgeTap by rememberUpdatedState(onStationBadgeTap)
     val latestTap by rememberUpdatedState(onMapTap)
     val latestCameraIdle by rememberUpdatedState(onMapCameraIdle)
     val latestBoundsChanged by rememberUpdatedState(onMapBoundsChanged)
+    val latestUserMapInteraction by rememberUpdatedState(onUserMapInteraction)
+    val latestInitialCenter by rememberUpdatedState(initialCenter)
+    val latestInitialZoom by rememberUpdatedState(initialZoom)
     val latestCameraMoveHandled by rememberUpdatedState(onCameraMoveHandled)
     val latestRequireTwoFingerPan by rememberUpdatedState(requireTwoFingerPan)
     val latestSingleFingerAttempt by rememberUpdatedState(onSingleFingerPanAttempt)
@@ -387,7 +396,6 @@ fun MunichScooterMapView(
         }
 
         map.setStyle(styleBuilder) { style ->
-            loadedStyleKey = desiredStyleKey
             if (isMinimalScooterMode) {
                 applyMinimalScooterStyleFilter(style)
             }
@@ -400,7 +408,8 @@ fun MunichScooterMapView(
                 isProminentLines = isProminentLines,
                 bucketVisibility = currentVis,
                 dynamicOverlay = currentOverlay,
-                isMinimalScooterMode = isMinimalScooterMode
+                isMinimalScooterMode = isMinimalScooterMode,
+                performanceMode = latestPerformanceMode
             )
             registeredTargetLabelImages.clear()
             registeredRouteLabelImages.clear()
@@ -428,6 +437,8 @@ fun MunichScooterMapView(
                 hideBackgroundStationLabels = currentPlannedRoute != null,
                 dimBackgroundNetwork = currentPlannedRoute?.transitSegments?.any { it.transitPath.size >= 2 } == true
             )
+            // Signal fully initialized style and layers only AFTER installLetzteMeileLayers has completed
+            loadedStyleKey = desiredStyleKey
         }
     }
 
@@ -578,7 +589,26 @@ fun MunichScooterMapView(
         updateUserLocationSource(style, userLocation)
     }
 
-    // 8. Smooth camera animation
+    // 7b. Dynamic performance mode visual adjustments: toggle casing & halo layers
+    LaunchedEffect(mapLibreMap, loadedStyleKey, performanceMode) {
+        val style = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!style.isFullyLoaded) return@LaunchedEffect
+        val visualExtrasVisibility = if (performanceMode) Property.NONE else Property.VISIBLE
+        style.getLayer(LAYER_ROUTE_TRANSIT_CASING)?.setProperties(
+            PropertyFactory.visibility(visualExtrasVisibility)
+        )
+        style.getLayer(LAYER_USER_LOC_HALO)?.setProperties(
+            PropertyFactory.visibility(visualExtrasVisibility)
+        )
+        style.getLayer(LAYER_TARGET_PIN_HALO)?.setProperties(
+            PropertyFactory.visibility(visualExtrasVisibility)
+        )
+        style.getLayer(LAYER_TARGET_CONNECTORS_ALT_BASE)?.setProperties(
+            PropertyFactory.visibility(visualExtrasVisibility)
+        )
+    }
+
+    // 8. Smooth or instant camera movement
     LaunchedEffect(mapLibreMap, cameraMoveRequest?.requestId) {
         val req = cameraMoveRequest ?: return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -586,7 +616,11 @@ fun MunichScooterMapView(
             .target(LatLng(req.target.latitude, req.target.longitude))
             .zoom(req.zoom)
             .build()
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(position), 650)
+        if (req.animate) {
+            map.animateCamera(CameraUpdateFactory.newCameraPosition(position), 650)
+        } else {
+            map.moveCamera(CameraUpdateFactory.newCameraPosition(position))
+        }
         latestCameraMoveHandled()
     }
 
@@ -677,13 +711,16 @@ fun MunichScooterMapView(
                             isScrollGesturesEnabled = !latestRequireTwoFingerPan
                         }
                         map.cameraPosition = CameraPosition.Builder()
-                            .target(LatLng(initialCenter.latitude, initialCenter.longitude))
-                            .zoom(initialZoom)
+                            .target(LatLng(latestInitialCenter.latitude, latestInitialCenter.longitude))
+                            .zoom(latestInitialZoom)
                             .build()
 
-                        map.addOnCameraMoveStartedListener {
+                        map.addOnCameraMoveStartedListener { reason ->
                             if (bundledLineTooltip != null) {
                                 bundledLineTooltip = null
+                            }
+                            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                                latestUserMapInteraction?.invoke()
                             }
                         }
 
@@ -914,7 +951,8 @@ private fun installLetzteMeileLayers(
     isProminentLines: Boolean,
     bucketVisibility: TransitBucketVisibility,
     dynamicOverlay: DynamicTransitOverlay,
-    isMinimalScooterMode: Boolean
+    isMinimalScooterMode: Boolean,
+    performanceMode: Boolean = false
 ) {
     // 1. Register Static Base Sources
     style.addSource(GeoJsonSource(SRC_DISTRICTS, MunichSBahnNetwork.buildDistrictsGeoJson()))
@@ -1029,7 +1067,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 12.2f,
         labelSpacingPx = 195f,
         terminalRadiusBase = 9.5f,
-        isBusBucket = true
+        isBusBucket = true,
+        performanceMode = performanceMode
     )
     addTransitBucketLayers(
         style = style,
@@ -1049,7 +1088,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 11.5f,
         labelSpacingPx = 195f,
         terminalRadiusBase = 10.0f,
-        isBusBucket = true
+        isBusBucket = true,
+        performanceMode = performanceMode
     )
 
     // 5. Regio & Fernverkehr Buckets (RE, RB, ICE, IC, EC — Dynamic + Static Fallback Base)
@@ -1071,7 +1111,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 9.5f,
         labelSpacingPx = 225f,
         terminalRadiusBase = 12.0f,
-        isBusBucket = false
+        isBusBucket = false,
+        performanceMode = performanceMode
     )
     addTransitBucketLayers(
         style = style,
@@ -1091,7 +1132,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 8.8f,
         labelSpacingPx = 220f,
         terminalRadiusBase = 12.5f,
-        isBusBucket = false
+        isBusBucket = false,
+        performanceMode = performanceMode
     )
 
     // 6a. Separate U-Bahn & Tram Bucket (exclusively visible in "Alle" mode; hidden in pure S-Bahn mode)
@@ -1113,7 +1155,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 10.6f,
         labelSpacingPx = 210f,
         terminalRadiusBase = 10.5f,
-        isBusBucket = false
+        isBusBucket = false,
+        performanceMode = performanceMode
     )
 
     // 6b. Pure S-Bahn Buckets (Dynamic MVV/Overpass S1..S20 + Static Munich Fallback Base)
@@ -1135,7 +1178,8 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 10.2f,
         labelSpacingPx = 210f,
         terminalRadiusBase = 11.0f,
-        isBusBucket = false
+        isBusBucket = false,
+        performanceMode = performanceMode
     )
     addTransitBucketLayers(
         style = style,
@@ -1155,19 +1199,45 @@ private fun installLetzteMeileLayers(
         stationMinZoom = 9.5f,
         labelSpacingPx = 210f,
         terminalRadiusBase = 11.5f,
-        isBusBucket = false
+        isBusBucket = false,
+        performanceMode = performanceMode
     )
 
     // 7. Scooter Street Routes from Selected Target to Nearest Stations (1, 2, 3):
-    //    Unselected alternatives render subtly underneath; selected option renders prominently on top!
+    //    Unselected alternatives: subtle solid base casing + dashed overlay
+    style.addLayer(
+        LineLayer(LAYER_TARGET_CONNECTORS_ALT_BASE, SRC_TARGET_CONNECTORS)
+            .withFilter(Expression.neq(Expression.get("isSelected"), Expression.literal(true)))
+            .withProperties(
+                PropertyFactory.visibility(if (performanceMode) Property.NONE else Property.VISIBLE),
+                PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#475569") else AndroidColor.parseColor("#94A3B8")),
+                PropertyFactory.lineWidth(1.6f),
+                PropertyFactory.lineOpacity(0.25f),
+                PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+    )
     style.addLayer(
         LineLayer(LAYER_TARGET_CONNECTORS_ALT, SRC_TARGET_CONNECTORS)
             .withFilter(Expression.neq(Expression.get("isSelected"), Expression.literal(true)))
             .withProperties(
                 PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#64748B") else AndroidColor.parseColor("#475569")),
-                PropertyFactory.lineWidth(2.4f),
+                PropertyFactory.lineWidth(2.2f),
+                PropertyFactory.lineOpacity(0.40f),
+                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.8f)),
+                PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+            )
+    )
+
+    //    Selected option: solid underlay casing (guarantees visibility on Mali-G71 GPUs) + vibrant dashed line on top
+    style.addLayer(
+        LineLayer(LAYER_TARGET_CONNECTORS_BASE, SRC_TARGET_CONNECTORS)
+            .withFilter(Expression.eq(Expression.get("isSelected"), Expression.literal(true)))
+            .withProperties(
+                PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#0F766E") else AndroidColor.parseColor("#004080")),
+                PropertyFactory.lineWidth(2.6f),
                 PropertyFactory.lineOpacity(0.35f),
-                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.2f)),
                 PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -1177,9 +1247,9 @@ private fun installLetzteMeileLayers(
             .withFilter(Expression.eq(Expression.get("isSelected"), Expression.literal(true)))
             .withProperties(
                 PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#2DD4BF") else AndroidColor.parseColor("#0065BD")),
-                PropertyFactory.lineWidth(4.0f),
+                PropertyFactory.lineWidth(3.6f),
                 PropertyFactory.lineOpacity(1.0f),
-                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.2f)),
+                PropertyFactory.lineDasharray(arrayOf(2.0f, 1.8f)),
                 PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
             )
@@ -1190,15 +1260,13 @@ private fun installLetzteMeileLayers(
             PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_POINT),
             PropertyFactory.iconImage(Expression.get("labelImageId")),
             PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
-            PropertyFactory.iconOpacity(
-                Expression.switchCase(
-                    Expression.eq(Expression.get("isSelected"), Expression.literal(true)),
-                    Expression.literal(1.0f),
-                    Expression.literal(0.76f)
-                )
-            ),
+            PropertyFactory.iconOpacity(1.0f),
             PropertyFactory.iconAllowOverlap(true),
-            PropertyFactory.iconIgnorePlacement(true)
+            PropertyFactory.iconIgnorePlacement(true),
+            PropertyFactory.textAllowOverlap(true),
+            PropertyFactory.textIgnorePlacement(true),
+            PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+            PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT)
         )
     )
 
@@ -1256,6 +1324,7 @@ private fun installLetzteMeileLayers(
     // 8. GPS User Location Dot
     style.addLayer(
         CircleLayer(LAYER_USER_LOC_HALO, SRC_USER_LOC).withProperties(
+            PropertyFactory.visibility(if (performanceMode) Property.NONE else Property.VISIBLE),
             PropertyFactory.circleColor(AndroidColor.parseColor("#3B82F6")),
             PropertyFactory.circleOpacity(0.24f),
             PropertyFactory.circleRadius(14f)
@@ -1273,6 +1342,7 @@ private fun installLetzteMeileLayers(
     // 9. Selected Target Pin
     style.addLayer(
         CircleLayer(LAYER_TARGET_PIN_HALO, SRC_TARGET_PIN).withProperties(
+            PropertyFactory.visibility(if (performanceMode) Property.NONE else Property.VISIBLE),
             PropertyFactory.circleColor(AndroidColor.parseColor("#0D9488")),
             PropertyFactory.circleOpacity(0.28f),
             PropertyFactory.circleRadius(16f)
@@ -1292,6 +1362,7 @@ private fun installLetzteMeileLayers(
     val transitCasingColor = if (isDarkTheme) AndroidColor.parseColor("#0B0F17") else AndroidColor.WHITE
     style.addLayer(
         LineLayer(LAYER_ROUTE_TRANSIT_CASING, SRC_ROUTE_TRANSIT_LEGS).withProperties(
+            PropertyFactory.visibility(if (performanceMode) Property.NONE else Property.VISIBLE),
             PropertyFactory.lineColor(transitCasingColor),
             PropertyFactory.lineWidth(
                 Expression.interpolate(
@@ -1337,12 +1408,21 @@ private fun installLetzteMeileLayers(
         )
     )
 
-    //     b) Dashed real street scooter legs & station pins on top
+    //     b) Dashed real street scooter legs & station pins on top (with solid base for GPU reliability)
+    style.addLayer(
+        LineLayer(LAYER_ROUTE_SCOOTER_LINE_BASE, SRC_ROUTE_SCOOTER_LEGS).withProperties(
+            PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#0F766E") else AndroidColor.parseColor("#065F46")),
+            PropertyFactory.lineWidth(2.6f),
+            PropertyFactory.lineOpacity(0.35f),
+            PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
+            PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
+        )
+    )
     style.addLayer(
         LineLayer(LAYER_ROUTE_SCOOTER_LINE, SRC_ROUTE_SCOOTER_LEGS).withProperties(
             PropertyFactory.lineColor(if (isDarkTheme) AndroidColor.parseColor("#2DD4BF") else AndroidColor.parseColor("#0D9488")),
-            PropertyFactory.lineWidth(3.8f),
-            PropertyFactory.lineDasharray(arrayOf(2.0f, 1.2f)),
+            PropertyFactory.lineWidth(3.6f),
+            PropertyFactory.lineDasharray(arrayOf(2.0f, 1.8f)),
             PropertyFactory.lineCap(Property.LINE_CAP_BUTT),
             PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
         )
@@ -1352,8 +1432,13 @@ private fun installLetzteMeileLayers(
             PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_POINT),
             PropertyFactory.iconImage(Expression.get("labelImageId")),
             PropertyFactory.iconAnchor(Property.ICON_ANCHOR_CENTER),
+            PropertyFactory.iconOpacity(1.0f),
             PropertyFactory.iconAllowOverlap(true),
-            PropertyFactory.iconIgnorePlacement(true)
+            PropertyFactory.iconIgnorePlacement(true),
+            PropertyFactory.textAllowOverlap(true),
+            PropertyFactory.textIgnorePlacement(true),
+            PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+            PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT)
         )
     )
     style.addLayer(
@@ -1415,7 +1500,8 @@ private fun addTransitBucketLayers(
     stationMinZoom: Float,
     labelSpacingPx: Float,
     terminalRadiusBase: Float,
-    isBusBucket: Boolean
+    isBusBucket: Boolean,
+    performanceMode: Boolean = false
 ) {
     // 1. Parallel Offset Lines
     style.addLayer(
@@ -1449,7 +1535,7 @@ private fun addTransitBucketLayers(
             ),
             PropertyFactory.textHaloColor(labelHaloColor),
             PropertyFactory.textHaloWidth(2.6f),
-            PropertyFactory.textHaloBlur(0.3f),
+            PropertyFactory.textHaloBlur(if (performanceMode) 0.0f else 0.3f),
             PropertyFactory.textKeepUpright(true),
             PropertyFactory.textMaxAngle(30f),
             PropertyFactory.textPadding(4f)
@@ -1502,7 +1588,7 @@ private fun addTransitBucketLayers(
                 PropertyFactory.textColor(labelTextColor),
                 PropertyFactory.textHaloColor(labelHaloColor),
                 PropertyFactory.textHaloWidth(2.1f),
-                PropertyFactory.textHaloBlur(0.35f),
+                PropertyFactory.textHaloBlur(if (performanceMode) 0.0f else 0.35f),
                 PropertyFactory.textAllowOverlap(false),
                 PropertyFactory.textPadding(2f)
             ).apply {
@@ -1572,7 +1658,7 @@ private fun addTransitBucketLayers(
                 PropertyFactory.textColor(labelTextColor),
                 PropertyFactory.textHaloColor(labelHaloColor),
                 PropertyFactory.textHaloWidth(2.2f),
-                PropertyFactory.textHaloBlur(0.35f),
+                PropertyFactory.textHaloBlur(if (performanceMode) 0.0f else 0.35f),
                 PropertyFactory.textAllowOverlap(false),
                 PropertyFactory.textPadding(2f)
             ).apply {
@@ -1836,8 +1922,6 @@ private fun updateDynamicOverlaySources(style: Style, overlay: DynamicTransitOve
     style.getSourceAs<GeoJsonSource>(SRC_DYN_REGIO_TERMINALS)?.setGeoJson(overlay.regioTerminalsGeoJson)
 }
 
-private val routeLabelBitmapSeq = AtomicLong(0L)
-
 private fun updateTargetSources(
     style: Style,
     isDarkTheme: Boolean,
@@ -1846,13 +1930,18 @@ private fun updateTargetSources(
     selectedStationIndex: Int,
     registeredImageIds: MutableSet<String>
 ) {
-    val previousImageIds = registeredImageIds.toList()
+    if (!style.isFullyLoaded) return
+    val targetPinSource = style.getSourceAs<GeoJsonSource>(SRC_TARGET_PIN) ?: return
+    val targetConnectorsSource = style.getSourceAs<GeoJsonSource>(SRC_TARGET_CONNECTORS) ?: return
+    val targetDistLabelsSource = style.getSourceAs<GeoJsonSource>(SRC_TARGET_DIST_LABELS) ?: return
+    val targetBadgesSource = style.getSourceAs<GeoJsonSource>(SRC_TARGET_STATION_BADGES) ?: return
+
     if (target == null) {
-        style.getSourceAs<GeoJsonSource>(SRC_TARGET_PIN)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_TARGET_CONNECTORS)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_TARGET_DIST_LABELS)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_TARGET_STATION_BADGES)?.setGeoJson(emptyFeatureCollection())
-        previousImageIds.forEach { style.removeImage(it) }
+        targetPinSource.setGeoJson(emptyFeatureCollection())
+        targetConnectorsSource.setGeoJson(emptyFeatureCollection())
+        targetDistLabelsSource.setGeoJson(emptyFeatureCollection())
+        targetBadgesSource.setGeoJson(emptyFeatureCollection())
+        registeredImageIds.forEach { style.removeImage(it) }
         registeredImageIds.clear()
         return
     }
@@ -1876,7 +1965,7 @@ private fun updateTargetSources(
             )
         )
     }.toString()
-    style.getSourceAs<GeoJsonSource>(SRC_TARGET_PIN)?.setGeoJson(pinJson)
+    targetPinSource.setGeoJson(pinJson)
 
     val topThree = nearestStations.take(3)
     val activeIdx = selectedStationIndex.coerceIn(0, (topThree.lastIndex).coerceAtLeast(0))
@@ -1916,98 +2005,104 @@ private fun updateTargetSources(
             }
         )
 
-        // Draw real street-routed polylines only (no straight crow-flies Luftlinie)
-        if (result.routePath.size >= 2) {
-            val distanceText = String.format(
-                Locale.GERMAN,
-                "%.1f km · %d min",
-                result.estimatedScooterKm,
-                result.estimatedScooterMinutes
-            )
-            val badgeFill = when {
-                isSelected && isDarkTheme -> AndroidColor.parseColor("#34D399")
-                isSelected -> AndroidColor.parseColor("#059669")
-                isDarkTheme -> AndroidColor.parseColor("#2E3440")
-                else -> AndroidColor.parseColor("#64748B")
-            }
-            val badgeTextColor = when {
-                isSelected && isDarkTheme -> AndroidColor.parseColor("#052E1E")
-                isSelected -> AndroidColor.WHITE
-                isDarkTheme -> AndroidColor.parseColor("#F3F4F6")
-                else -> AndroidColor.WHITE
-            }
-            val badgeBorderColor = when {
-                isSelected && isDarkTheme -> AndroidColor.parseColor("#052E1E")
-                isSelected -> AndroidColor.WHITE
-                isDarkTheme -> AndroidColor.parseColor("#AEB6C2")
-                else -> AndroidColor.WHITE
-            }
-            val labelTextColor = when {
-                isSelected && isDarkTheme -> AndroidColor.parseColor("#34D399")
-                isSelected -> AndroidColor.parseColor("#047857")
-                isDarkTheme -> AndroidColor.parseColor("#AEB6C2")
-                else -> AndroidColor.parseColor("#334155")
-            }
-            val bitmap = renderRouteLabelBitmap(
-                rankNumber = rank,
-                distanceText = distanceText,
-                badgeDiameterDp = if (isSelected) 19.0f else 16.0f,
-                badgeTextSizeDp = if (isSelected) 11.0f else 9.5f,
-                badgeBorderDp = if (isSelected) 1.5f else 1.2f,
-                gapDp = if (isSelected) 4.5f else 3.8f,
-                labelTextSizeDp = if (isSelected) 12.0f else 10.2f,
-                labelHaloStrokeDp = if (isSelected) 4.4f else 4.0f,
-                badgeFillColor = badgeFill,
-                badgeTextColor = badgeTextColor,
-                badgeBorderColor = badgeBorderColor,
-                labelTextColor = labelTextColor,
-                labelHaloColor = labelHaloColor
-            )
-            val imageId = "lm-target-lbl-$rank-${if (isSelected) "sel" else "alt"}-${routeLabelBitmapSeq.incrementAndGet()}"
-            style.addImage(imageId, bitmap)
-            newImageIds.add(imageId)
-
-            lineFeatures.put(
-                buildPolylineFeature(
-                    points = result.routePath,
-                    props = JSONObject()
-                        .put("rank", rank)
-                        .put("isSelected", isSelected)
-                )
-            )
-            val midpoint = computePolylineMidpoint(result.routePath)
-            distLabelFeatures.put(
-                buildPointFeature(
-                    point = midpoint,
-                    props = JSONObject()
-                        .put("labelImageId", imageId)
-                        .put("rank", rank)
-                        .put("isSelected", isSelected)
-                )
-            )
+        // Use real street-routed polyline when available, falling back gracefully to direct line if routing in progress or offline
+        val effectivePath = if (result.routePath.size >= 2) {
+            result.routePath
+        } else {
+            listOf(target.location, result.station.location)
         }
+
+        val distanceText = String.format(
+            Locale.GERMAN,
+            "%.1f km · %d min",
+            result.estimatedScooterKm,
+            result.estimatedScooterMinutes
+        )
+        val badgeFill = when {
+            isSelected && isDarkTheme -> AndroidColor.parseColor("#34D399")
+            isSelected -> AndroidColor.parseColor("#059669")
+            isDarkTheme -> AndroidColor.parseColor("#2E3440")
+            else -> AndroidColor.parseColor("#64748B")
+        }
+        val badgeTextColor = when {
+            isSelected && isDarkTheme -> AndroidColor.parseColor("#052E1E")
+            isSelected -> AndroidColor.WHITE
+            isDarkTheme -> AndroidColor.parseColor("#F3F4F6")
+            else -> AndroidColor.WHITE
+        }
+        val badgeBorderColor = when {
+            isSelected && isDarkTheme -> AndroidColor.parseColor("#052E1E")
+            isSelected -> AndroidColor.WHITE
+            isDarkTheme -> AndroidColor.parseColor("#AEB6C2")
+            else -> AndroidColor.WHITE
+        }
+        val labelTextColor = when {
+            isSelected && isDarkTheme -> AndroidColor.parseColor("#34D399")
+            isSelected -> AndroidColor.parseColor("#047857")
+            isDarkTheme -> AndroidColor.parseColor("#AEB6C2")
+            else -> AndroidColor.parseColor("#334155")
+        }
+        val bitmap = renderRouteLabelBitmap(
+            rankNumber = rank,
+            distanceText = distanceText,
+            badgeDiameterDp = if (isSelected) 19.0f else 16.0f,
+            badgeTextSizeDp = if (isSelected) 11.0f else 9.5f,
+            badgeBorderDp = if (isSelected) 1.5f else 1.2f,
+            gapDp = if (isSelected) 4.5f else 3.8f,
+            labelTextSizeDp = if (isSelected) 12.0f else 10.2f,
+            labelHaloStrokeDp = if (isSelected) 4.4f else 4.0f,
+            badgeFillColor = badgeFill,
+            badgeTextColor = badgeTextColor,
+            badgeBorderColor = badgeBorderColor,
+            labelTextColor = labelTextColor,
+            labelHaloColor = labelHaloColor
+        )
+        // Deterministic ID per rank prevents texture race conditions and continuous sprite churn
+        val imageId = "lm-target-dist-$rank"
+        style.addImage(imageId, bitmap)
+        newImageIds.add(imageId)
+
+        lineFeatures.put(
+            buildPolylineFeature(
+                points = effectivePath,
+                props = JSONObject()
+                    .put("rank", rank)
+                    .put("isSelected", isSelected)
+            )
+        )
+        val midpoint = computePolylineMidpoint(effectivePath)
+        distLabelFeatures.put(
+            buildPointFeature(
+                point = midpoint,
+                props = JSONObject()
+                    .put("labelImageId", imageId)
+                    .put("rank", rank)
+                    .put("isSelected", isSelected)
+            )
+        )
     }
 
     val linesJson = JSONObject().apply {
         put("type", "FeatureCollection")
         put("features", lineFeatures)
     }.toString()
-    style.getSourceAs<GeoJsonSource>(SRC_TARGET_CONNECTORS)?.setGeoJson(linesJson)
+    targetConnectorsSource.setGeoJson(linesJson)
 
     val distLabelsJson = JSONObject().apply {
         put("type", "FeatureCollection")
         put("features", distLabelFeatures)
     }.toString()
-    style.getSourceAs<GeoJsonSource>(SRC_TARGET_DIST_LABELS)?.setGeoJson(distLabelsJson)
+    targetDistLabelsSource.setGeoJson(distLabelsJson)
 
     val badgesJson = JSONObject().apply {
         put("type", "FeatureCollection")
         put("features", badgeFeatures)
     }.toString()
-    style.getSourceAs<GeoJsonSource>(SRC_TARGET_STATION_BADGES)?.setGeoJson(badgesJson)
+    targetBadgesSource.setGeoJson(badgesJson)
 
-    // Remove superseded label bitmaps only AFTER the GeoJSON source points to the new IDs (zero flicker)
-    previousImageIds.forEach { style.removeImage(it) }
+    // Only remove images that are no longer part of active slots
+    val toRemove = registeredImageIds - newImageIds.toSet()
+    toRemove.forEach { style.removeImage(it) }
     registeredImageIds.clear()
     registeredImageIds.addAll(newImageIds)
 }
@@ -2045,13 +2140,18 @@ private fun updatePlannedRouteSources(
     route: GeographicScooterRoute?,
     registeredImageIds: MutableSet<String>
 ) {
-    val previousImageIds = registeredImageIds.toList()
+    if (!style.isFullyLoaded) return
+    val transitSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_TRANSIT_LEGS) ?: return
+    val scooterSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LEGS) ?: return
+    val scooterLabelsSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LABELS) ?: return
+    val pinsSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE_PINS) ?: return
+
     if (route == null) {
-        style.getSourceAs<GeoJsonSource>(SRC_ROUTE_TRANSIT_LEGS)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LEGS)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LABELS)?.setGeoJson(emptyFeatureCollection())
-        style.getSourceAs<GeoJsonSource>(SRC_ROUTE_PINS)?.setGeoJson(emptyFeatureCollection())
-        previousImageIds.forEach { style.removeImage(it) }
+        transitSource.setGeoJson(emptyFeatureCollection())
+        scooterSource.setGeoJson(emptyFeatureCollection())
+        scooterLabelsSource.setGeoJson(emptyFeatureCollection())
+        pinsSource.setGeoJson(emptyFeatureCollection())
+        registeredImageIds.forEach { style.removeImage(it) }
         registeredImageIds.clear()
         return
     }
@@ -2075,7 +2175,7 @@ private fun updatePlannedRouteSources(
             )
         }
     }
-    style.getSourceAs<GeoJsonSource>(SRC_ROUTE_TRANSIT_LEGS)?.setGeoJson(
+    transitSource.setGeoJson(
         JSONObject().put("type", "FeatureCollection").put("features", transitFeatures).toString()
     )
 
@@ -2088,93 +2188,101 @@ private fun updatePlannedRouteSources(
     val routeBadgeFill = AndroidColor.parseColor("#0D9488")
     val routeTextColor = if (isDarkTheme) AndroidColor.parseColor("#5EEAD4") else AndroidColor.parseColor("#0F766E")
 
-    if (route.originStation.routePath.size >= 2) {
-        val originLabel = String.format(
-            Locale.GERMAN,
-            "%.1f km · %d min",
-            route.originStation.estimatedScooterKm,
-            route.originStation.estimatedScooterMinutes
-        )
-        val bitmap = renderRouteLabelBitmap(
-            rankNumber = "1",
-            distanceText = originLabel,
-            badgeDiameterDp = 18.5f,
-            badgeTextSizeDp = 10.8f,
-            badgeBorderDp = 1.5f,
-            gapDp = 4.5f,
-            labelTextSizeDp = 11.5f,
-            labelHaloStrokeDp = 4.4f,
-            badgeFillColor = routeBadgeFill,
-            badgeTextColor = AndroidColor.WHITE,
-            badgeBorderColor = AndroidColor.WHITE,
-            labelTextColor = routeTextColor,
-            labelHaloColor = labelHaloColor
-        )
-        val imageId = "lm-route-lbl-1-${routeLabelBitmapSeq.incrementAndGet()}"
-        style.addImage(imageId, bitmap)
-        newImageIds.add(imageId)
-
-        scooterFeatures.put(
-            buildPolylineFeature(
-                points = route.originStation.routePath,
-                props = JSONObject()
-            )
-        )
-        scooterLabelFeatures.put(
-            buildPointFeature(
-                point = computePolylineMidpoint(route.originStation.routePath),
-                props = JSONObject().put("labelImageId", imageId)
-            )
-        )
+    val effectiveOriginPath = if (route.originStation.routePath.size >= 2) {
+        route.originStation.routePath
+    } else {
+        listOf(route.startLocation.location, route.originStation.station.location)
     }
+    val originLabel = String.format(
+        Locale.GERMAN,
+        "%.1f km · %d min",
+        route.originStation.estimatedScooterKm,
+        route.originStation.estimatedScooterMinutes
+    )
+    val originBitmap = renderRouteLabelBitmap(
+        rankNumber = "1",
+        distanceText = originLabel,
+        badgeDiameterDp = 18.5f,
+        badgeTextSizeDp = 10.8f,
+        badgeBorderDp = 1.5f,
+        gapDp = 4.5f,
+        labelTextSizeDp = 11.5f,
+        labelHaloStrokeDp = 4.4f,
+        badgeFillColor = routeBadgeFill,
+        badgeTextColor = AndroidColor.WHITE,
+        badgeBorderColor = AndroidColor.WHITE,
+        labelTextColor = routeTextColor,
+        labelHaloColor = labelHaloColor
+    )
+    val originImageId = "lm-route-dist-origin"
+    style.addImage(originImageId, originBitmap)
+    newImageIds.add(originImageId)
 
-    if (route.destinationStation.routePath.size >= 2) {
-        val destLabel = String.format(
-            Locale.GERMAN,
-            "%.1f km · %d min",
-            route.destinationStation.estimatedScooterKm,
-            route.destinationStation.estimatedScooterMinutes
+    scooterFeatures.put(
+        buildPolylineFeature(
+            points = effectiveOriginPath,
+            props = JSONObject()
         )
-        val bitmap = renderRouteLabelBitmap(
-            rankNumber = "2",
-            distanceText = destLabel,
-            badgeDiameterDp = 18.5f,
-            badgeTextSizeDp = 10.8f,
-            badgeBorderDp = 1.5f,
-            gapDp = 4.5f,
-            labelTextSizeDp = 11.5f,
-            labelHaloStrokeDp = 4.4f,
-            badgeFillColor = routeBadgeFill,
-            badgeTextColor = AndroidColor.WHITE,
-            badgeBorderColor = AndroidColor.WHITE,
-            labelTextColor = routeTextColor,
-            labelHaloColor = labelHaloColor
+    )
+    scooterLabelFeatures.put(
+        buildPointFeature(
+            point = computePolylineMidpoint(effectiveOriginPath),
+            props = JSONObject().put("labelImageId", originImageId)
         )
-        val imageId = "lm-route-lbl-2-${routeLabelBitmapSeq.incrementAndGet()}"
-        style.addImage(imageId, bitmap)
-        newImageIds.add(imageId)
+    )
 
-        scooterFeatures.put(
-            buildPolylineFeature(
-                points = route.destinationStation.routePath,
-                props = JSONObject()
-            )
-        )
-        scooterLabelFeatures.put(
-            buildPointFeature(
-                point = computePolylineMidpoint(route.destinationStation.routePath),
-                props = JSONObject().put("labelImageId", imageId)
-            )
-        )
+    val effectiveDestPath = if (route.destinationStation.routePath.size >= 2) {
+        route.destinationStation.routePath
+    } else {
+        listOf(route.destinationStation.station.location, route.destinationLocation.location)
     }
-    style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LEGS)?.setGeoJson(
+    val destLabel = String.format(
+        Locale.GERMAN,
+        "%.1f km · %d min",
+        route.destinationStation.estimatedScooterKm,
+        route.destinationStation.estimatedScooterMinutes
+    )
+    val destBitmap = renderRouteLabelBitmap(
+        rankNumber = "2",
+        distanceText = destLabel,
+        badgeDiameterDp = 18.5f,
+        badgeTextSizeDp = 10.8f,
+        badgeBorderDp = 1.5f,
+        gapDp = 4.5f,
+        labelTextSizeDp = 11.5f,
+        labelHaloStrokeDp = 4.4f,
+        badgeFillColor = routeBadgeFill,
+        badgeTextColor = AndroidColor.WHITE,
+        badgeBorderColor = AndroidColor.WHITE,
+        labelTextColor = routeTextColor,
+        labelHaloColor = labelHaloColor
+    )
+    val destImageId = "lm-route-dist-dest"
+    style.addImage(destImageId, destBitmap)
+    newImageIds.add(destImageId)
+
+    scooterFeatures.put(
+        buildPolylineFeature(
+            points = effectiveDestPath,
+            props = JSONObject()
+        )
+    )
+    scooterLabelFeatures.put(
+        buildPointFeature(
+            point = computePolylineMidpoint(effectiveDestPath),
+            props = JSONObject().put("labelImageId", destImageId)
+        )
+    )
+
+    scooterSource.setGeoJson(
         JSONObject().put("type", "FeatureCollection").put("features", scooterFeatures).toString()
     )
-    style.getSourceAs<GeoJsonSource>(SRC_ROUTE_SCOOTER_LABELS)?.setGeoJson(
+    scooterLabelsSource.setGeoJson(
         JSONObject().put("type", "FeatureCollection").put("features", scooterLabelFeatures).toString()
     )
 
-    previousImageIds.forEach { style.removeImage(it) }
+    val toRemove = registeredImageIds - newImageIds.toSet()
+    toRemove.forEach { style.removeImage(it) }
     registeredImageIds.clear()
     registeredImageIds.addAll(newImageIds)
 
